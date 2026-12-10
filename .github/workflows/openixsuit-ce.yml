@@ -24,13 +24,14 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - &setup_node
         name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 20
+          package-manager-cache: false
 
       - name: Check tag and desktop version
         if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -50,7 +51,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -114,7 +115,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - *setup_node
 
@@ -124,7 +125,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -196,6 +197,7 @@ jobs:
               libusb=$(otool -L "$release_dir/openixsuit-ce" | awk '$1 ~ /\/libusb-1[.]0([.][0-9]+)?[.]dylib$/ {print $1}')
               test -f "$libusb"
               libusb_name="${libusb##*/}"
+              rm -f "$release_dir/$libusb_name"
               cp "$libusb" "$release_dir/$libusb_name"
               for binary in openixsuit-ce openixsuit-ai; do
                 install_name_tool -change "$libusb" "@loader_path/../Frameworks/$libusb_name" "$release_dir/$binary"
@@ -235,7 +237,7 @@ jobs:
           "$app/Contents/MacOS/openixsuit-ai" --help
 
       - name: Upload bundle artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: openixsuit-ce-${{ matrix.platform }}
           path: |
@@ -257,9 +259,9 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
       - name: Generate static updater manifest
@@ -272,7 +274,7 @@ jobs:
             --pub-date "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
             --output artifacts/openixsuit-ce-update.json
       - name: Upload assets to desktop GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           files: artifacts/**/*
