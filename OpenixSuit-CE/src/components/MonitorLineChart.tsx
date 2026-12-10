@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 
+import { selectMonitorSample, type HoverPeak } from "./monitorChartHover";
+
 // 统一图表：按容器实际像素宽度 1:1 渲染（viewBox = 实际宽高），
 // 卡片缩放时折线重新排布，字号/线宽保持固定，不再整体机械缩放。
 export function MonitorLineChart({
@@ -29,6 +31,7 @@ export function MonitorLineChart({
   height?: number;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const retainedPeak = useRef<HoverPeak | null>(null);
   const [w, setW] = useState(0);
   const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
 
@@ -67,7 +70,10 @@ export function MonitorLineChart({
     return `M ${padX},${baseY} L ${pointsOf(values).replace(/ /g, " L ")} L ${svgW - padX},${baseY} Z`;
   };
 
-  const clearPointer = () => setPointer(null);
+  const clearPointer = () => {
+    retainedPeak.current = null;
+    setPointer(null);
+  };
   const trackPointer = (event: PointerEvent<SVGSVGElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect();
     if (bounds.width > 0) {
@@ -78,11 +84,13 @@ export function MonitorLineChart({
     }
   };
   const pointerX = pointer === null ? null : pointer.x * svgW;
-  const sampleFraction = pointerX === null ? null
-    : Math.min(1, Math.max(0, (pointerX - padX) / Math.max(1, plotWidth)));
-  const sampleIndex = sampleFraction === null || sampleTimes.length === 0
-    ? null
-    : Math.round((sampleTimes.length - 1) * sampleFraction);
+  const selection = pointer && pointerX !== null
+    ? selectMonitorSample(series, sampleTimes, pointerX - padX, pointer.y, plotWidth, yOf, retainedPeak.current)
+    : null;
+  useLayoutEffect(() => {
+    retainedPeak.current = selection?.peak ?? null;
+  }, [selection]);
+  const sampleIndex = selection?.index ?? null;
   const hoverX = sampleIndex === null ? 0 : xOf(sampleIndex, sampleTimes.length);
   const tooltipWidth = Math.min(168, svgW);
   const tooltipLeft = Math.max(0, Math.min(svgW - tooltipWidth, (pointerX ?? 0) - tooltipWidth / 2));

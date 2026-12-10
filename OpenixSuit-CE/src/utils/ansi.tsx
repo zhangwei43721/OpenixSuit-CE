@@ -217,6 +217,7 @@ export const LogMarkedText = memo(function LogMarkedText({ text }: { text: strin
 
 export interface AnsiTextProps {
   text: string;
+  firstSequence?: number;
   showTimestamps?: boolean;
   ansiEnabled?: boolean;
   searchQuery?: string;
@@ -229,6 +230,7 @@ export interface AnsiTextProps {
 
 export const AnsiText = memo(function AnsiText({
   text,
+  firstSequence = 0,
   showTimestamps = false,
   ansiEnabled = true,
   searchQuery = "",
@@ -254,7 +256,7 @@ export const AnsiText = memo(function AnsiText({
           if (!(caseSensitive ? body : body.toLowerCase()).includes(needle)) return null;
         }
         return (
-          <div key={index} data-log-line={index} className="min-h-[1.25rem]">
+          <div key={firstSequence + index} data-log-line={index} className="min-h-[1.25rem]">
             {renderLine(line, showTimestamps, highlightLine, levelFormat)}
           </div>
         );

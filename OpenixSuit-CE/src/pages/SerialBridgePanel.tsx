@@ -1,10 +1,11 @@
 import { AnsiText, LogMarkedText } from "../utils/ansi";
-import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { memo, useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowRight, ChevronDown, Play, Settings2, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { isAtLogEnd, LogViewport } from "../components/LogViewport";
 import type { LogProfile, LogSessionChange, SerialFormat, SerialLineCoding } from "../types/workbench";
 
 interface BridgePort {
@@ -588,11 +589,6 @@ export function SerialBridgePanel({
     };
   }, [clearRunningBridge, onBridgeError, prepareOutput, showBridge]);
 
-  useLayoutEffect(() => {
-    const element = output.current;
-    if (visible && element && display.autoScroll && !followPaused) element.scrollTop = element.scrollHeight;
-  }, [rows, visible, display, followPaused]);
-
   const startBridge = useCallback(async (options: { profileId: string } | {
     firstSessionId: string; secondSessionId: string;
   }) => {
@@ -817,27 +813,32 @@ export function SerialBridgePanel({
         </div>
       )}
       <div className="relative min-h-0 flex-1">
-        <div
-          ref={output}
+        <LogViewport
+          follow={visible && display.autoScroll && !followPaused}
+          firstSequence={visibleRows[0]?.sequence}
+          viewKey={`${display.direction}:${display.format}`}
+          viewportRef={(element) => { output.current = element; }}
           data-bridge-output
           onScroll={(event) => {
             const element = event.currentTarget;
             if (display.autoScroll && visible && element.clientHeight) {
-              setFollowPaused(element.scrollHeight - element.clientHeight - element.scrollTop > 24);
+              setFollowPaused(!isAtLogEnd(element));
             }
           }}
           className="h-full overflow-auto bg-slate-50 font-mono text-xs dark:bg-slate-950"
         >
-        {visibleRows.length === 0 && (active || (!waitingForRestore && !canStart) || rows.length > 0) && (
-          <p className="p-3 font-sans text-slate-500 dark:text-slate-400">
-            {t(rows.length > 0 ? "multiLog.bridge.noMatchingRows"
-              : active ? "multiLog.bridge.waiting" : "multiLog.bridge.instructions")}
-          </p>
-        )}
-        {visibleRows.map((row) => (
-          <BridgeLogRecord key={row.sequence} row={row} format={display.format} showTimestamps={display.showTimestamps} />
-        ))}
-        </div>
+          <div>
+            {visibleRows.length === 0 && (active || (!waitingForRestore && !canStart) || rows.length > 0) && (
+              <p className="p-3 font-sans text-slate-500 dark:text-slate-400">
+                {t(rows.length > 0 ? "multiLog.bridge.noMatchingRows"
+                  : active ? "multiLog.bridge.waiting" : "multiLog.bridge.instructions")}
+              </p>
+            )}
+            {visibleRows.map((row) => (
+              <BridgeLogRecord key={row.sequence} row={row} format={display.format} showTimestamps={display.showTimestamps} />
+            ))}
+          </div>
+        </LogViewport>
         {visibleRows.length > 0 && (!display.autoScroll || followPaused) && (
           <button
             type="button"

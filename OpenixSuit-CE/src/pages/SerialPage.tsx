@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { adbDeviceKey, adbDeviceOnline, adbSerialAmbiguous, resolveAdbDevice, type AdbDevice } from "../components/TopBar";
+import { isAtLogEnd, LogViewport } from "../components/LogViewport";
 import {
   DeviceWorkspace,
   LogProfile,
@@ -391,6 +392,7 @@ function appendChunkToLines(
   const normalized = chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const parts = normalized.split("\n");
   const next = prevLines.slice();
+  let sequence = (next[next.length - 1]?.sequence ?? -1) + 1;
 
   let startIdx = 0;
   if (!endsWithNewline && next.length > 0) {
@@ -407,7 +409,7 @@ function appendChunkToLines(
     if (i === parts.length - 1 && parts[i] === "") {
       continue;
     }
-    next.push({ ts, text: parts[i] });
+    next.push({ sequence: sequence++, ts, text: parts[i] });
     addedLines++;
   }
 
@@ -739,17 +741,13 @@ function SerialPageContent({
       if (!el || pane.hidden || !el.clientHeight) continue;
       const pendingFormat = pendingFormatScroll.current.get(pane.paneId);
       if (pendingFormat) {
-        if (!pane.autoScroll || pane.followPaused) {
-          el.scrollTop = formatScrollPositions.current[pane.paneId]?.[pane.receiveFormat] ?? 0;
-        }
+        el.scrollTop = pane.autoScroll && !pane.followPaused
+          ? el.scrollHeight : formatScrollPositions.current[pane.paneId]?.[pane.receiveFormat] ?? 0;
         requestAnimationFrame(() => requestAnimationFrame(() => {
           if (pendingFormatScroll.current.get(pane.paneId) === pendingFormat) {
             pendingFormatScroll.current.delete(pane.paneId);
           }
         }));
-      }
-      if (pane.autoScroll && !pane.followPaused) {
-        el.scrollTop = el.scrollHeight;
       }
     }
     if (newPaneId.current && panes.some((pane) => pane.paneId === newPaneId.current)) {
@@ -776,7 +774,7 @@ function SerialPageContent({
     if (!pane.autoScroll || pendingFormatScroll.current.has(pane.paneId)) return;
     const scrollable = element.scrollHeight > element.clientHeight;
     if (!scrollable) return;
-    const paused = element.scrollHeight - element.clientHeight - element.scrollTop > 3;
+    const paused = !isAtLogEnd(element);
     if (paused !== pane.followPaused) updatePane(pane.paneId, { followPaused: paused, ...(paused ? {} : { followNewLines: 0 }) });
   };
 
@@ -1607,8 +1605,11 @@ function SerialPageContent({
 
                     <div className="relative min-h-0 flex-1">
                       {/* Output Terminal Area */}
-                      <div
-                        ref={(el) => {
+                      <LogViewport
+                        follow={pane.autoScroll && !pane.followPaused}
+                        firstSequence={receivedLines[0]?.sequence}
+                        viewKey={`${pane.source}:${pane.receiveFormat}:${pane.filterOnly ? pane.searchQuery : ""}`}
+                        viewportRef={(el) => {
                           if (el) scrollRefs.current[pane.paneId] = el;
                           else delete scrollRefs.current[pane.paneId];
                         }}
@@ -1629,6 +1630,7 @@ function SerialPageContent({
                         ) : (
                           <AnsiText
                             text={displayLines}
+                            firstSequence={receivedLines[0].sequence}
                             showTimestamps={pane.showTimestamps}
                             ansiEnabled={pane.ansiEnabled && !hexOutput}
                             searchQuery={pane.searchQuery}
@@ -1639,7 +1641,7 @@ function SerialPageContent({
                               : undefined}
                           />
                         )}
-                      </div>
+                      </LogViewport>
                       {!pane.panel && receivedLines.length > 0 && (!pane.autoScroll || pane.followPaused) && (
                         <button
                           type="button"

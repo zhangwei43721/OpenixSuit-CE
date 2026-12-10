@@ -1,6 +1,7 @@
 import type { SerialLineEnding } from "../types/workbench";
 
 export interface BufferedLine {
+  sequence: number;
   ts: string;
   text: string;
 }
@@ -32,6 +33,7 @@ export function appendHexRows(lines: BufferedLine[], bytes: Uint8Array, timestam
   let offset = 0;
   const next = lines.slice();
   const last = next[next.length - 1];
+  let sequence = (last?.sequence ?? -1) + 1;
   const columns = last ? (last.text.length + 1) / 3 : 0;
   if (last && columns < HEX_ROW_LENGTH) {
     const count = Math.min(bytes.length, HEX_ROW_LENGTH - columns);
@@ -41,7 +43,7 @@ export function appendHexRows(lines: BufferedLine[], bytes: Uint8Array, timestam
   }
   for (; offset < bytes.length; offset += HEX_ROW_LENGTH) {
     const values = Array.from(bytes.subarray(offset, offset + HEX_ROW_LENGTH), (byte) => HEX_BYTES[byte]);
-    next.push({ ts: timestamp, text: values.join(" ") });
+    next.push({ sequence: sequence++, ts: timestamp, text: values.join(" ") });
   }
   return next.length > MAX_HEX_ROWS ? next.slice(-MAX_HEX_ROWS) : next;
 }
