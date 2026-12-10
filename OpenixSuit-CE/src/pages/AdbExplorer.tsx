@@ -1,3 +1,4 @@
+import { workspaceKey } from "../workspaceWindow";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -68,7 +69,7 @@ function detectMonacoLanguage(path: string): string {
 
 function readSavedPaths(): Record<string, string> {
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_PATHS_KEY) || "{}");
+    return JSON.parse(localStorage.getItem(workspaceKey(STORAGE_PATHS_KEY)) || "{}");
   } catch {
     return {};
   }
@@ -85,7 +86,7 @@ function savePathForSerial(serial: string, path: string) {
   if (!serial) return;
   const map = readSavedPaths();
   map[serial] = path;
-  localStorage.setItem(STORAGE_PATHS_KEY, JSON.stringify(map));
+  localStorage.setItem(workspaceKey(STORAGE_PATHS_KEY), JSON.stringify(map));
 }
 
 type PromptModal =
@@ -111,7 +112,7 @@ export function AdbExplorer({
   );
   const [entries, setEntries] = useState<AdbDetailedFileEntry[]>([]);
   const [selectedNames, setSelectedNames] = useState<string[]>([]);
-  const [viewMode, setViewMode] = useState<"grid" | "list">(() => localStorage.getItem(VIEW_MODE_KEY) === "list" ? "list" : "grid");
+  const [viewMode, setViewMode] = useState<"grid" | "list">(() => localStorage.getItem(workspaceKey(VIEW_MODE_KEY)) === "list" ? "list" : "grid");
   const [search, setSearch] = useState("");
   const [copiedPath, setCopiedPath] = useState("");
   const [sort, setSort] = useState<{ field: FileSort; descending: boolean }>({ field: "name", descending: false });
@@ -588,7 +589,7 @@ export function AdbExplorer({
 
   function changeView(mode: "grid" | "list") {
     setViewMode(mode);
-    localStorage.setItem(VIEW_MODE_KEY, mode);
+    localStorage.setItem(workspaceKey(VIEW_MODE_KEY), mode);
   }
 
   async function copyPath(path: string) {

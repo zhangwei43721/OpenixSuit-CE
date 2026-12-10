@@ -1,4 +1,4 @@
-use crate::state::{app_data_dir, emit_ai_sync, load_json_or_default, save_json_pretty};
+use crate::state::{app_data_dir, emit_workspace_sync, load_json_or_default, save_json_pretty};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter};
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PowerProfile {
+    pub workspace_id: Option<String>,
     pub id: String,
     pub name: String,
     pub draft: bool,
@@ -293,32 +294,60 @@ async fn execute_single_step(profile: &PowerProfile, is_on: bool) -> Result<Stri
     }
 }
 
-pub async fn power_execute_async(profile_id: &str, action: &str) -> Result<String, String> {
-    let profiles = power_list_profiles()?;
-    let profile = profiles
-        .into_iter()
-        .find(|p| p.id == profile_id)
-        .ok_or_else(|| format!("Power profile not found: {}", profile_id))?;
-    if profile.draft {
-        return Err(format!(
-            "Confirm the power profile '{}' before executing it",
-            profile.name
-        ));
-    }
+fn belongs_to_workspace(
+    profile: &PowerProfile,
+    scope: Option<&str>,
+    workspace: Option<&crate::monitor::DeviceWorkspace>,
+) -> bool {
+    profile.workspace_id.as_deref() == scope
+        || (profile.workspace_id.is_none()
+            && workspace.is_some_and(|workspace| workspace.power_profile_id == profile.id))
+}
 
+pub(crate) fn execution_profile(profile_id: &str, scope: Option<&str>) -> Result<PowerProfile, String> {
+    let workspace = crate::monitor::workspaces::configured_workspace(scope)?;
+    let mut profile = power_list_profiles()?.into_iter()
+        .find(|profile| profile.id == profile_id)
+        .ok_or_else(|| format!("Power profile not found: {profile_id}"))?;
+    if !belongs_to_workspace(&profile, scope, workspace.as_ref()) {
+        return Err("Power profile does not belong to this workspace".into());
+    }
+    if profile.draft {
+        return Err(format!("Confirm the power profile '{}' before executing it", profile.name));
+    }
+    if let Some(workspace) = workspace.filter(|_| matches!(profile.kind.as_str(), "serial_relay" | "serial_dtr_rts")) {
+        let ports = crate::serial::serial_list_ports()?;
+        profile.port_name = workspace.serial_ports.iter().find_map(|slot| {
+            let actual = crate::ipc_server::workspace::resolve_port(slot, &ports)?;
+            (slot.port_name == profile.port_name || crate::serial::same_port(&actual, &profile.port_name))
+                .then_some(actual)
+        }).ok_or_else(|| format!("Power serial port '{}' is not available in workspace '{}'", profile.port_name, workspace.name))?;
+    }
+    Ok(profile)
+}
+
+pub(crate) async fn power_execute_async(profile_id: &str, action: &str, scope: Option<&str>) -> Result<String, String> {
+    let profile_id = profile_id.to_owned();
+    let scope = scope.map(str::to_owned);
+    let profile = tokio::task::spawn_blocking(move || execution_profile(&profile_id, scope.as_deref()))
+        .await.map_err(|error| error.to_string())??;
+    execute_profile(&profile, action).await
+}
+
+pub(crate) async fn execute_profile(profile: &PowerProfile, action: &str) -> Result<String, String> {
     let act = action.trim().to_ascii_lowercase();
     match act.as_str() {
-        "on" => execute_single_step(&profile, true).await,
-        "off" => execute_single_step(&profile, false).await,
+        "on" => execute_single_step(profile, true).await,
+        "off" => execute_single_step(profile, false).await,
         "cycle" => {
-            let off_msg = execute_single_step(&profile, false).await?;
+            let off_msg = execute_single_step(profile, false).await?;
             let delay_ms = if profile.cycle_delay_ms == 0 {
                 1000
             } else {
                 profile.cycle_delay_ms
             };
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            let on_msg = execute_single_step(&profile, true).await?;
+            let on_msg = execute_single_step(profile, true).await?;
             Ok(format!(
                 "Power cycle completed ({} -> sleep {}ms -> {})",
                 off_msg, delay_ms, on_msg
@@ -340,7 +369,7 @@ pub fn power_execute_internal(profile_id: &str, action: &str) -> Result<String, 
             .enable_all()
             .build()
             .map_err(|e| format!("Failed to create Tokio runtime: {}", e))?;
-        rt.block_on(power_execute_async(&pid, &act))
+        rt.block_on(power_execute_async(&pid, &act, None))
     })
     .join()
     .map_err(|_| "Power execution thread panicked".to_string())?
@@ -398,7 +427,7 @@ pub fn save_profile_draft(
         .iter_mut()
         .find(|previous| previous.id == profile.id)
     {
-        if !previous.draft {
+        if previous.workspace_id != profile.workspace_id || !previous.draft {
             return Err(format!(
                 "Power profile '{}' is already confirmed. Use a new draft ID",
                 profile.id
@@ -431,24 +460,49 @@ pub fn power_confirm_profile(mut profile: PowerProfile) -> Result<PowerProfile, 
 #[tauri::command]
 pub async fn power_execute(
     app: AppHandle,
+    window: tauri::Window,
     profile_id: String,
     action: String,
 ) -> Result<String, String> {
-    emit_ai_sync(
-        &app,
+    let scope = crate::workspace_window::workspace_from_label(window.label());
+    emit_workspace_sync(
+        &app, scope.as_deref(),
         "ui",
         "power",
         "started",
         format!("Executing power '{}' on profile '{}'", action, profile_id),
     );
-    match power_execute_async(&profile_id, &action).await {
+    match power_execute_async(&profile_id, &action, scope.as_deref()).await {
         Ok(msg) => {
-            emit_ai_sync(&app, "ui", "power", "completed", msg.clone());
+            emit_workspace_sync(&app, scope.as_deref(), "ui", "power", "completed", msg.clone());
             Ok(msg)
         }
         Err(err) => {
-            emit_ai_sync(&app, "ui", "power", "error", err.clone());
+            emit_workspace_sync(&app, scope.as_deref(), "ui", "power", "error", err.clone());
             Err(err)
         }
+    }
+}
+
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn power_profiles_are_owned_or_explicitly_linked() {
+        let legacy = PowerProfile { id: "linked".into(), ..Default::default() };
+        let owned = PowerProfile { workspace_id: Some("device-a".into()), ..Default::default() };
+        let workspace = crate::monitor::DeviceWorkspace {
+            id: "device-a".into(),
+            power_profile_id: legacy.id.clone(),
+            ..Default::default()
+        };
+        assert!(belongs_to_workspace(&owned, Some("device-a"), Some(&workspace)));
+        assert!(belongs_to_workspace(&legacy, Some("device-a"), Some(&workspace)));
+        assert!(!belongs_to_workspace(&owned, None, None));
+        let other = crate::monitor::DeviceWorkspace { id: "device-b".into(), ..Default::default() };
+        assert!(!belongs_to_workspace(&legacy, Some("device-b"), Some(&other)));
+        assert!(!belongs_to_workspace(&owned, Some("device-b"), Some(&other)));
     }
 }

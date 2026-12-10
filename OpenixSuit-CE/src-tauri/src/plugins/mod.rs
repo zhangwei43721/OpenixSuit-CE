@@ -7,7 +7,7 @@ mod worker;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub(crate) use jobs::Jobs;
 pub(crate) use providers::Providers;
@@ -80,9 +80,16 @@ struct ProviderAction {
 #[tauri::command]
 pub(crate) async fn plugin_request(
     app: AppHandle,
+    window: tauri::Window,
     action: String,
     args: Value,
 ) -> Result<Value, String> {
+    let workspace = crate::workspace_window::workspace_from_label(window.label());
+    let mut args = args;
+    if !args.is_object() {
+        return Err("Expected plugin arguments".into());
+    }
+    args["workspace_id"] = json!(workspace);
     dispatch(&app, "gui", &action, args).await
 }
 
@@ -92,6 +99,22 @@ pub(crate) async fn dispatch(
     action: &str,
     args: Value,
 ) -> Result<Value, String> {
+    let workspace = args
+        .get("workspace_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(run_id) = args.get("run_id").and_then(Value::as_str) {
+        require_workspace(
+            jobs::get(app, run_id)?.workspace_id.as_deref(),
+            workspace.as_deref(),
+        )?;
+    }
+    if let Some(session_id) = args.get("session_id").and_then(Value::as_str) {
+        require_workspace(
+            providers::workspace(app, session_id)?.as_deref(),
+            workspace.as_deref(),
+        )?;
+    }
     match action {
         "validate" => {
             let PackagePath { path } = parse(args)?;
@@ -101,12 +124,27 @@ pub(crate) async fn dispatch(
             let PackageOutput { path, output: file } = parse(args)?;
             blocking(move || output(packages::pack(&path, &file)?)).await
         }
-        "list" => blocking(|| output(packages::list()?)).await,
+        "list" => {
+            blocking(move || {
+                output(
+                    packages::list()?
+                        .into_iter()
+                        .map(|p| p.scoped(workspace.as_deref()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .await
+        }
         "describe" => {
             let id = required_id(&args)?.to_owned();
-            blocking(move || output(packages::get(&id)?)).await
+            blocking(move || output(packages::get(&id)?.scoped(workspace.as_deref()))).await
         }
-        "runs" => output(jobs::list(app, optional_id(&args)?)),
+        "runs" => output(
+            jobs::list(app, optional_id(&args)?)
+                .into_iter()
+                .filter(|r| r.workspace_id == workspace)
+                .collect::<Vec<_>>(),
+        ),
         "run_get" => {
             let RunId { run_id } = parse(args)?;
             output(jobs::get(app, &run_id)?)
@@ -124,7 +162,12 @@ pub(crate) async fn dispatch(
             let _lock = LIFECYCLE.lock().await;
             output(jobs::start(app, request, source, json!({}), None)?.snapshot())
         }
-        "providers" => output(providers::list(app, optional_id(&args)?)),
+        "providers" => output(
+            providers::list(app, optional_id(&args)?)
+                .into_iter()
+                .filter(|r| r.workspace_id == workspace)
+                .collect::<Vec<_>>(),
+        ),
         "provider_start" => {
             let request = parse(args)?;
             let _lock = LIFECYCLE.lock().await;
@@ -144,13 +187,13 @@ pub(crate) async fn dispatch(
             output(providers::call(app, &session_id, &operation, inputs).await?)
         }
         "install_github" | "update" => {
-            let result = change_github_package(app, action, args).await?;
+            let result = change_github_package(app, action, args, workspace).await?;
             let _ = app.emit("plugins-changed", ());
             Ok(result)
         }
         "install" | "configure" | "uninstall" => {
             let _lock = LIFECYCLE.lock().await;
-            let result = change_package(app, action, args).await?;
+            let result = change_package(app, action, args, workspace).await?;
             let _ = app.emit("plugins-changed", ());
             Ok(result)
         }
@@ -158,7 +201,44 @@ pub(crate) async fn dispatch(
     }
 }
 
-async fn change_package(app: &AppHandle, action: &str, args: Value) -> Result<Value, String> {
+fn require_workspace(actual: Option<&str>, expected: Option<&str>) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err("Plugin task belongs to another workspace".into())
+    }
+}
+
+fn validate_target(
+    app: &AppHandle,
+    workspace: Option<&str>,
+    target: Option<&str>,
+) -> Result<(), String> {
+    let Some(target) = target.filter(|target| !target.is_empty()) else {
+        return Ok(());
+    };
+    let Some(bindings) = crate::monitor::workspaces::configured_workspace(workspace)? else {
+        return Ok(());
+    };
+    if target.starts_with("bus:") {
+        let backend = app.state::<crate::state::AppState>().usb_backend.lock()
+            .map_err(|e| e.to_string())?.clone();
+        let devices = crate::efex::scan_devices_with_backend(&backend);
+        if crate::ipc_server::workspace::bound_fel(&bindings, &devices).iter().any(|device| device.id == target) {
+            return Ok(());
+        }
+        Err(format!("FEL/FES target '{target}' is not available in workspace '{}'", bindings.name))
+    } else {
+        crate::ipc_server::workspace::adb_target(&bindings, target).map(|_| ())
+    }
+}
+
+async fn change_package(
+    app: &AppHandle,
+    action: &str,
+    args: Value,
+    workspace: Option<String>,
+) -> Result<Value, String> {
     match action {
         "install" => {
             let PackagePath { path } = parse(args)?;
@@ -168,12 +248,27 @@ async fn change_package(app: &AppHandle, action: &str, args: Value) -> Result<Va
             })
             .await?;
             require_idle(app, &id)?;
-            blocking(move || output(packages::install(&path, None)?)).await
+            blocking(move || output(packages::install(&path, None)?.scoped(workspace.as_deref())))
+                .await
         }
         "configure" => {
             let PluginConfig { id, config } = parse(args)?;
-            require_idle(app, &id)?;
-            blocking(move || output(packages::configure(&id, config)?)).await
+            if jobs::list(app, Some(&id)).iter().any(|job| {
+                job.workspace_id == workspace
+                    && matches!(job.status.as_str(), "running" | "awaiting_confirmation")
+            }) || providers::list(app, Some(&id))
+                .iter()
+                .any(|s| s.workspace_id == workspace && s.status != "stopped")
+            {
+                return Err(
+                    "Stop this workspace’s plugin sessions before changing their configuration"
+                        .into(),
+                );
+            }
+            if let Some(id) = workspace.as_deref() {
+                crate::ipc_server::workspace::find(id)?;
+            }
+            blocking(move || output(packages::configure(&id, config, workspace.as_deref())?)).await
         }
         "uninstall" => {
             let id = required_id(&args)?.to_owned();
@@ -192,6 +287,7 @@ async fn change_github_package(
     app: &AppHandle,
     action: &str,
     args: Value,
+    workspace: Option<String>,
 ) -> Result<Value, String> {
     let (repo, expected_id) = if action == "update" {
         let id = required_id(&args)?.to_owned();
@@ -212,7 +308,7 @@ async fn change_github_package(
             return Err("The installed plugin source changed while downloading the update".into());
         }
     }
-    blocking(move || output(staged.install()?)).await
+    blocking(move || output(staged.install()?.scoped(workspace.as_deref()))).await
 }
 
 pub(crate) async fn run_trigger(
@@ -222,11 +318,13 @@ pub(crate) async fn run_trigger(
     device: Option<String>,
     inputs: Map<String, Value>,
     incident: Value,
+    workspace_id: Option<String>,
 ) -> Result<String, String> {
     let _lock = LIFECYCLE.lock().await;
     let job = jobs::start(
         app,
         jobs::RunRequest {
+            workspace_id,
             id,
             action,
             device,
@@ -245,6 +343,15 @@ pub(crate) fn provider_logs(
     lines: usize,
 ) -> Option<Vec<String>> {
     providers::recent(app, session_id, lines)
+}
+
+pub(crate) fn workspace_busy(app: &AppHandle, workspace: &str) -> bool {
+    jobs::list(app, None).iter().any(|r| {
+        r.workspace_id.as_deref() == Some(workspace)
+            && matches!(r.status.as_str(), "running" | "awaiting_confirmation")
+    }) || providers::list(app, None)
+        .iter()
+        .any(|s| s.workspace_id.as_deref() == Some(workspace) && s.status != "stopped")
 }
 
 pub(crate) async fn shutdown(app: &AppHandle) {

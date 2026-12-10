@@ -25,13 +25,13 @@
 
 ### 布局与导航
 - **主框架（`src/App.tsx`）**：
-  - `TopBar`（`src/components/TopBar.tsx`）：展示已连接的 FEL/ADB 设备、工作区选择器（`WorkspaceModal`）及状态信息。
+  - `TopBar`（`src/components/TopBar.tsx`）：显示软件名称、工作区菜单和当前窗口的设备状态。工作区菜单负责切换、新建、连接设置和移除，打开工作区时按 ID 创建或聚焦独立窗口。应用启动时恢复上次使用的功能页。
   - `Sidebar`（`src/components/Sidebar.tsx`）：支持折叠、分组与拖拽排序的侧边栏（布局持久化至 `localStorage` 的 `openix_sidebar_layout_v1`），默认包含 3 个分组：
     - `firmware`：`firmware`（`FlashHub`，含标准刷机 `FirmwareFlash`、裸盘直刷 `GenericFlash`、格式转换 `FirmwareConverter`、解包与 DTB `FirmwareInspector`。标准刷机内的「高级分区布局」由 `SectorFlash` 提供）、`debugger`（`EfelDebugger`）、`gpio`（`GpioViewer`）
     - `debug`：`monitor`（`DeviceMonitorPage`）、`serial`（多路日志 `SerialPage`，每个分屏可选 USB CDC／串口或指定设备的 ADB 命令）、`adb-term`（`AdbTerminalPage`）、`adb`（`AdbExplorer`）、`screen`（`AdbScreenPage`）
     - `automation`：`automation`（`AutomationPage`）、`ai`（`AiWorkbenchPage`）
     - 另有 `settings`（`SettingsPage`）以及动态插件标签页（`ext:<plugin_id>`，通过 `PluginRunner` 渲染）。
-  - **懒挂载与保活**：多路日志随应用启动挂载，恢复串口、ADB 日志采集和串口互转，并在任何标签页接收 CLI 配置。其他页面首次访问时挂载（`visitedTabs`），切换标签页时保留已挂载页面和会话。
+  - **懒挂载与保活**：每个窗口只挂载自己工作区的分屏和互转。退出时仍需采集的工作区在应用启动后由后台窗口恢复。关闭工作区窗口保留会话，主窗口负责退出软件。CLI 使用 `--workspace ID` 将命令投递到同一工作区。其他页面首次访问时挂载（`visitedTabs`），切换标签页时保留已挂载页面和会话。
   - `LogDrawer`（`src/components/LogDrawer.tsx`）：底部可折叠日志抽屉，汇总前后端日志与 AI 同步事件。
 
 ### 样式与主题系统
@@ -75,9 +75,9 @@
    - 支持 FEL 下直接读写 PIO 寄存器（`read_pio_port`、`write_pio_pin`）以及 ADB 下 GPIO 探测与控制（`adb_detect_gpio`、`adb_detect_gpio_port`、`adb_set_gpio`）。
 7. **`serial/mod.rs`**：
    - 基于 `serialport` crate，支持多串口会话、缓冲区轮询、DTR/RTS 信号控制与日志文件读写（`serial_list_ports`、`serial_open`、`serial_close`、`serial_list_sessions`、`serial_write`、`serial_set_signals`、`serial_get_buffer`、`serial_list_log_files`、`serial_read_log_file`）。
-   - `adb_log/` 负责启动和停止指定设备的 ADB 日志采集，向页面发送数据和结束状态，两种来源共用历史日志目录。
+   - `adb_log/` 负责启动和停止指定设备的 ADB 日志采集，向页面发送数据和结束状态，两种来源与串口互转共用日志保存策略。历史文件管理和归属由 `log_history.rs` 维护，分块读取和正文搜索由 `log_history_query.rs` 提供；前端与客户端 CLI 都走同一个 `log_history` 分发接口。
 8. **`monitor/mod.rs`**：
-   - 采集 ADB 设备实时指标（CPU、内存、温度、网络、存储、电池、`top`），管理存储挂载/卸载（`/mnt/`、`/media/`、`/storage/`）、设备工作区与刷写历史（`adb_get_metrics`、`adb_storage_mount`、`workspace_list`、`workspace_save`、`flash_history_*`）。
+   - 采集 ADB 设备实时指标（CPU、内存、温度、网络、存储、电池、`top`），管理存储挂载/卸载（`/mnt/`、`/media/`、`/storage/`）、设备工作区与刷写历史（`adb_get_metrics`、`adb_storage_mount`、`workspace_list`、`workspace_upsert`、`workspace_remove`、`flash_history_*`）。
 9. **`power/mod.rs` 与 `triggers/mod.rs`**：
    - 电源配置管理（`power_list_profiles`、`power_save_profiles`、`power_execute`）与自动化触发规则（`trigger_list_rules`、`trigger_save_rules`、`trigger_test_rule`、`trigger_list_incidents`、`trigger_clear_incidents`），在 `setup()` 中通过 `triggers::start_trigger_watcher` 启动后台监听。
 10. **`plugins/mod.rs` 与 `ipc_server/mod.rs`**：

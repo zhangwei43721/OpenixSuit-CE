@@ -1,4 +1,5 @@
 use crate::log_capture::{CaptureWriter, LogCapturePolicy};
+use crate::log_history::{LogOrigin, Record};
 use crate::log_sessions::{notify_session, LogDisplayOptions, LogSession, LogSessionChangeKind};
 use crate::state::{epoch_ms, epoch_secs, format_compact_utc, format_utc_timestamp, AppState};
 use base64::engine::general_purpose::STANDARD as B64_ENGINE;
@@ -42,6 +43,7 @@ pub struct SerialPortInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SerialSessionInfo {
     pub id: String,
+    pub origin: LogOrigin,
     pub port_name: String,
     pub baud_rate: u32,
     pub log_path: String,
@@ -156,6 +158,7 @@ pub struct SerialLogEntry {
 
 pub struct SerialSessionHandle {
     pub id: String,
+    pub(crate) origin: LogOrigin,
     pub(crate) label: Option<String>,
     pub port_name: String,
     pub baud_rate: u32,
@@ -174,6 +177,7 @@ pub struct SerialSessionHandle {
 impl SerialSessionHandle {
     pub fn info(&self) -> SerialSessionInfo {
         SerialSessionInfo {
+            origin: self.origin.clone(),
             id: self.id.clone(),
             port_name: self.port_name.clone(),
             baud_rate: self.baud_rate,
@@ -217,6 +221,7 @@ fn push_line_to_ring(buffer: &Arc<Mutex<VecDeque<String>>>, line: String) {
 }
 
 fn record_complete_line(
+    workspace_id: Option<&str>,
     app: &AppHandle,
     session_id: &str,
     port_name: &str,
@@ -227,7 +232,7 @@ fn record_complete_line(
 ) {
     let _ = log_writer.record_line(ts_str, &line);
     push_line_to_ring(buffer, line.clone());
-    crate::triggers::on_serial_line(app, session_id, port_name, &line);
+    crate::triggers::on_serial_line(app, session_id, port_name, &line, workspace_id);
 }
 
 fn get_session(state: &AppState, session_id: &str) -> Result<Arc<SerialSessionHandle>, String> {
@@ -409,6 +414,7 @@ pub fn serial_open(
     baud_rate: u32,
     line_coding: Option<SerialLineCoding>,
     serial_options: Option<SerialOptions>,
+    origin: Option<LogOrigin>,
 ) -> Result<SerialSessionInfo, String> {
     open_serial_session(
         &app,
@@ -419,6 +425,7 @@ pub fn serial_open(
         SerialOpenOptions {
             line_coding,
             serial_options,
+            origin: origin.unwrap_or_default(),
         },
         None,
         None,
@@ -475,6 +482,7 @@ fn serial_write_interrupted(error: &io::Error, port_name: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct SerialOpenOptions {
+    pub(crate) origin: LogOrigin,
     pub(crate) line_coding: Option<SerialLineCoding>,
     pub(crate) serial_options: Option<SerialOptions>,
 }
@@ -495,8 +503,21 @@ pub(crate) fn open_serial_session(
         session_id.trim().to_string()
     };
 
-    let baud = if baud_rate == 0 { 115200 } else { baud_rate };
-    let requested_coding = options.line_coding.map(SerialLineCoding::normalize);
+    let origin = options
+        .origin
+        .resolve(label.as_deref().unwrap_or(&port_name))?;
+    let (port_name, baud, requested_coding) = if let Some(workspace) = crate::monitor::workspaces::configured_workspace(origin.workspace_id.as_deref())? {
+        let ports = serial_list_ports()?;
+        let (slot, actual) = workspace.serial_ports.iter().find_map(|slot| {
+            let actual = crate::ipc_server::workspace::resolve_port(slot, &ports)?;
+            (slot.port_name == port_name || same_port(&actual, &port_name)).then_some((slot, actual))
+        }).ok_or_else(|| format!("Serial port '{port_name}' is not bound to workspace '{}'", workspace.name))?;
+        let selected = if same_port(&actual, &port_name) { port_name } else { actual };
+        (selected, slot.baud_rate, slot.line_coding.clone().or(options.line_coding))
+    } else {
+        (port_name, if baud_rate == 0 { 115200 } else { baud_rate }, options.line_coding)
+    };
+    let requested_coding = requested_coding.map(SerialLineCoding::normalize);
     let mut sessions = state
         .serial_sessions
         .lock()
@@ -512,12 +533,16 @@ pub(crate) fn open_serial_session(
     }) {
         if active.is_open()
             && label.is_some()
+            && origin.workspace_id == active.origin.workspace_id
             && active.baud_rate == baud
             && requested_coding
                 .as_ref()
                 .is_none_or(|coding| *coding == active.line_coding)
         {
             return Ok((Arc::clone(active), false));
+        }
+        if origin.workspace_id != active.origin.workspace_id {
+            return Err(format!("Serial port '{port_name}' is in use by workspace '{}'", active.origin.workspace_name.as_deref().unwrap_or("global")));
         }
         return Err(format!(
             "Serial port '{port_name}' is already open at {} baud ({} data bits, {} stop bits, {} parity, {} flow control)",
@@ -539,15 +564,22 @@ pub(crate) fn open_serial_session(
         .try_clone()
         .map_err(|e| format!("Failed to clone serial port '{}': {}", port_name, e))?;
 
-    let log_dir = state.log_capture.logs_directory()?;
+    let policy = state.log_capture.for_workspace(origin.workspace_id.as_deref())?;
+    let log_dir = policy.logs_directory()?;
     let log_file_name = format!(
-        "{}_{}.log",
+        "{}_{}_{}_{}.log",
         sanitize_port_name(&port_name),
-        format_compact_utc(epoch_secs())
+        format_compact_utc(epoch_secs()),
+        epoch_ms(),
+        crate::log_capture::next_sequence()
     );
     let log_path = log_dir.join(&log_file_name);
     let log_path_str = log_path.to_string_lossy().to_string();
-    let mut log_writer = CaptureWriter::new(state.log_capture.clone(), log_path)?;
+    let mut log_writer = CaptureWriter::managed(
+        policy,
+        log_path,
+        Record::new(origin.clone(), "serial", port_name.clone()),
+    )?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(AtomicBool::new(true));
@@ -556,6 +588,7 @@ pub(crate) fn open_serial_session(
 
     let handle = Arc::new(SerialSessionHandle {
         id: sid.clone(),
+        origin,
         label,
         port_name: port_name.clone(),
         baud_rate: baud,
@@ -596,7 +629,7 @@ pub(crate) fn open_serial_session(
                     break;
                 }
                 Ok(n) => {
-                    let bridge_at_read = bridge.current().ok().flatten();
+                    let bridge_at_read = bridge.current(&worker_handle.origin.workspace_id).ok().flatten();
                     let now_ms = epoch_ms();
                     last_rx_epoch_ms.store(now_ms, Ordering::Relaxed);
                     let ts_str = format_utc_timestamp(now_ms);
@@ -623,6 +656,7 @@ pub(crate) fn open_serial_session(
                             text.pop();
                         }
                         record_complete_line(
+                            worker_handle.origin.workspace_id.as_deref(),
                             &app,
                             &sid,
                             &port_name,
@@ -637,6 +671,7 @@ pub(crate) fn open_serial_session(
                         let raw_line: Vec<u8> = pending.drain(..).collect();
                         let text = String::from_utf8_lossy(&raw_line).to_string();
                         record_complete_line(
+                            worker_handle.origin.workspace_id.as_deref(),
                             &app,
                             &sid,
                             &port_name,
@@ -675,6 +710,7 @@ pub(crate) fn open_serial_session(
             }
             if !text.is_empty() {
                 record_complete_line(
+                    worker_handle.origin.workspace_id.as_deref(),
                     &app,
                     &sid,
                     &port_name,
@@ -777,7 +813,14 @@ pub fn serial_list_sessions(state: State<'_, AppState>) -> Result<Vec<SerialSess
         .serial_sessions
         .lock()
         .map_err(|_| "Serial sessions lock poisoned".to_string())?;
-    let mut list: Vec<SerialSessionInfo> = guard.values().map(|s| s.info()).collect();
+    let mut list: Vec<SerialSessionInfo> = guard
+        .values()
+        .map(|s| {
+            let mut info = s.info();
+            info.log_path = state.log_capture.current_path(&info.log_path);
+            info
+        })
+        .collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(list)
 }
@@ -943,17 +986,8 @@ fn read_log_file_in(
         .find(|candidate| fs::symlink_metadata(candidate).is_ok_and(|meta| meta.is_file()))
         .ok_or_else(|| format!("Log file not found: {file_name}"))?;
 
-    let bytes = fs::read(&target).map_err(|e| format!("Failed to read log file: {}", e))?;
-    let content = String::from_utf8_lossy(&bytes).to_string();
-
-    match tail_lines {
-        Some(n) => {
-            let lines: Vec<&str> = content.lines().collect();
-            let skip = lines.len().saturating_sub(n);
-            Ok(lines[skip..].join("\n"))
-        }
-        None => Ok(content),
-    }
+    crate::log_history_query::read_text_tail(&target, tail_lines)
+        .map_err(|error| format!("Failed to read log file: {error}"))
 }
 
 #[cfg(test)]

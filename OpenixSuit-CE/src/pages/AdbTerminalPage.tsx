@@ -14,6 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { workspaceKey } from "../workspaceWindow";
 import { useAdbTerminal } from "./useAdbTerminal";
 
 interface AdbTerminalPageProps {
@@ -36,7 +37,8 @@ const DEFAULT_QUICK_COMMANDS: QuickCommandItem[] = [
 
 function loadSavedQuickCommands(): QuickCommandItem[] {
   try {
-    const raw = localStorage.getItem(STORAGE_QUICK_CMDS_KEY);
+    const raw = localStorage.getItem(workspaceKey(STORAGE_QUICK_CMDS_KEY))
+      ?? localStorage.getItem(STORAGE_QUICK_CMDS_KEY);
     if (!raw) return DEFAULT_QUICK_COMMANDS;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -68,7 +70,7 @@ export function AdbTerminalPage({ serial, onLog }: AdbTerminalPageProps) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_QUICK_CMDS_KEY, JSON.stringify(quickCommands));
+      localStorage.setItem(workspaceKey(STORAGE_QUICK_CMDS_KEY), JSON.stringify(quickCommands));
     } catch {
       // ignore
     }

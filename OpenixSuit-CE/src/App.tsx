@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ask, message } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -19,11 +20,15 @@ import { AutomationPage } from "./pages/AutomationPage";
 import { AiWorkbenchPage } from "./pages/AiWorkbenchPage";
 import { PluginRunner } from "./pages/PluginRunner";
 import { SettingsPage } from "./pages/SettingsPage";
+import { copyWorkspaceLayout } from "./utils/workspaceTemplate";
+import { WorkspaceMenu } from "./components/WorkspaceMenu";
 import { WorkspaceModal } from "./components/WorkspaceModal";
 import { getExtensionTabs, InstalledPlugin } from "./types/plugin";
 import { DeviceWorkspace } from "./types/workbench";
 
-const STORAGE_ADB_SERIAL_KEY = "adb_last_serial";
+import { defaultWorkspace, workspaceNeedsLogRestore } from "./pages/logWorkspaceStorage";
+import { workspaceKey, windowWorkspaceId } from "./workspaceWindow";
+import { workspaceAdbSlots, workspaceAdbDevices, workspaceFelDevices } from "./utils/workspaceBindings";
 
 function resolveTheme(mode: ThemeMode): "dark" | "light" {
   if (mode === "dark" || mode === "light") return mode;
@@ -40,6 +45,7 @@ function applyTheme(mode: ThemeMode): "dark" | "light" {
 }
 
 interface AiSyncEventPayload {
+  workspace_id?: string;
   source: string;
   action: string;
   status: "started" | "completed" | "error";
@@ -48,7 +54,7 @@ interface AiSyncEventPayload {
 
 export default function App() {
   const { i18n } = useTranslation();
-  const [activeTab, setActiveTab] = useState<TabKey>(() => getFirstSidebarTab());
+  const [activeTab, setActiveTab] = useState<TabKey>(() => (localStorage.getItem(workspaceKey("active_tab")) as TabKey) || getFirstSidebarTab());
   const [visitedTabs, setVisitedTabs] = useState<Record<string, boolean>>(() => ({
     firmware: false,
     serial: false,
@@ -63,13 +69,12 @@ export default function App() {
     settings: false,
     [activeTab]: true,
   }));
+  const [pluginsLoaded, setPluginsLoaded] = useState(false);
   const [plugins, setPlugins] = useState<InstalledPlugin[]>([]);
   const extensionTabs = useMemo(() => getExtensionTabs(plugins), [plugins]);
   const [workspaces, setWorkspaces] = useState<DeviceWorkspace[]>([]);
   const [workspacesLoaded, setWorkspacesLoaded] = useState(false);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(
-    () => localStorage.getItem("active_workspace_id") || null
-  );
+  const activeWorkspaceId = windowWorkspaceId();
   const [workspaceModal, setWorkspaceModal] = useState<{
     open: boolean;
     editing: DeviceWorkspace | null;
@@ -79,15 +84,21 @@ export default function App() {
   >([]);
   const [adbJumpRequest, setAdbJumpRequest] = useState<{ path: string; seq: number } | null>(null);
 
-  const activeWorkspace = useMemo(
-    () => workspaces.find((w) => w.id === activeWorkspaceId) || null,
-    [workspaces, activeWorkspaceId]
-  );
+  const inheritedDefault = useMemo(() => defaultWorkspace(i18n.t("nav.globalDefault")), [i18n.language]);
+  const workspaceList = useMemo(() => workspaces.some(ws => ws.id === "")
+    ? workspaces
+    : [inheritedDefault, ...workspaces], [workspaces, inheritedDefault]);
+  const activeWorkspace = workspaceList.find(workspace => workspace.id === (activeWorkspaceId ?? "")) ?? null;
 
   const refreshWorkspaces = useCallback(async () => {
     try {
       const list = await invoke<DeviceWorkspace[]>("workspace_list");
       setWorkspaces(Array.isArray(list) ? list : []);
+      if (!activeWorkspaceId) {
+        for (const item of list.filter(item => workspaceNeedsLogRestore(item.id))) {
+          void invoke("open_workspace_window", { id: item.id, background: true }).catch(error => message(String(error), { kind: "error" }));
+        }
+      }
     } catch {
       setWorkspaces([]);
     } finally {
@@ -97,10 +108,12 @@ export default function App() {
 
   const refreshPlugins = useCallback(async () => {
     try {
-      const list = await invoke<InstalledPlugin[]>("plugin_request", { action: "list", args: {} });
+      const list = await invoke<InstalledPlugin[]>("plugin_request", { action: "list", args: { workspace_id: activeWorkspaceId } });
       setPlugins(Array.isArray(list) ? list : []);
     } catch {
       setPlugins([]);
+    } finally {
+      setPluginsLoaded(true);
     }
   }, []);
   const [collapsed, setCollapsed] = useState(false);
@@ -108,19 +121,15 @@ export default function App() {
   const [switchingEfex, setSwitchingEfex] = useState(false);
   const [efexSwitchNotice, setEfexSwitchNotice] = useState<{ text: string; failed?: boolean } | null>(null);
   const [aiSyncStatus, setAiSyncStatus] = useState<string | null>(null);
-  const [felDevices, setFelDevices] = useState<FelDevice[]>([]);
-  const [adbDevices, setAdbDevices] = useState<AdbDevice[]>([]);
-  const [preferredAdbTarget, setPreferredAdbTarget] = useState(
-    () => localStorage.getItem(STORAGE_ADB_SERIAL_KEY) || ""
-  );
-  const adbNames = useMemo(() => {
-    const names = new Map<string, string>();
-    for (const workspace of workspaces) {
-      const device = resolveAdbDevice(workspace.adb_serial, adbDevices);
-      if (device && workspace.name) names.set(adbDeviceKey(device), workspace.name);
-    }
-    return names;
-  }, [workspaces, adbDevices]);
+  const [allFelDevices, setFelDevices] = useState<FelDevice[]>([]);
+  const [allAdbDevices, setAdbDevices] = useState<AdbDevice[]>([]);
+  const adbDevices = useMemo(() => activeWorkspace ? workspaceAdbDevices(activeWorkspace, allAdbDevices) : [], [activeWorkspace, allAdbDevices]);
+  const felDevices = useMemo(() => activeWorkspace ? workspaceFelDevices(activeWorkspace, allFelDevices) : [], [activeWorkspace, allFelDevices]);
+  const adbSlots = activeWorkspace ? workspaceAdbSlots(activeWorkspace) : [];
+  const [chosenTarget, setPreferredAdbTarget] = useState(() => localStorage.getItem(workspaceKey("adb_target")) || "");
+  const adbDeviceKeyForSlot = (target: string) => { const match = resolveAdbDevice(target, allAdbDevices); return match ? adbDeviceKey(match) : ""; };
+  const preferredAdbTarget = adbSlots.find(slot => slot.target === chosenTarget || adbDeviceKeyForSlot(slot.target) === chosenTarget)?.target || adbSlots.find(slot => slot.target)?.target || "";
+  const adbNames = new Map(adbSlots.map(slot => [slot.target, slot.label]));
   const selectedAdbDevice = resolveAdbDevice(preferredAdbTarget, adbDevices);
   const selectedAdbTarget = selectedAdbDevice ? adbDeviceKey(selectedAdbDevice) : "";
   const selectedAdbSerial = adbDeviceOnline(selectedAdbDevice) ? selectedAdbTarget : "";
@@ -141,18 +150,13 @@ export default function App() {
   }, []);
 
   const selectTab = (tab: TabKey) => {
+    localStorage.setItem(workspaceKey("active_tab"), tab);
     setActiveTab(tab);
     setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
   };
 
   const applyAdbDevices = useCallback((devices: AdbDevice[]) => {
     setAdbDevices(devices);
-    const saved = localStorage.getItem(STORAGE_ADB_SERIAL_KEY) || "";
-    const device = saved ? resolveAdbDevice(saved, devices) : devices.length === 1 ? devices[0] : undefined;
-    // 旧配置遇到重复序列号后要求重新选择，避免拔掉一块板时误绑定剩下的板。
-    const preferred = adbSerialAmbiguous(saved, devices) ? `adb-ambiguous:${saved}` : device ? adbDeviceKey(device) : saved;
-    if (preferred !== saved) localStorage.setItem(STORAGE_ADB_SERIAL_KEY, preferred);
-    setPreferredAdbTarget(preferred);
   }, []);
 
   const refreshAllDevices = async () => {
@@ -182,7 +186,7 @@ export default function App() {
     const showWin = () => {
       if (shown) return;
       shown = true;
-      getCurrentWindow().show().catch(() => {});
+      if (!activeWorkspaceId) getCurrentWindow().show().catch(() => {});
     };
     const fallbackTimer = setTimeout(showWin, 250);
 
@@ -204,14 +208,24 @@ export default function App() {
     }, 50);
 
     const unlisten = listen<{ connected: boolean; count: number }>("usb-hotplug", (event) => {
-      appendLog(
+      if (!activeWorkspaceId) appendLog(
         `USB 热插拔事件: ${event.payload.connected ? "connected" : "disconnected"} (${event.payload.count})`
       );
       refreshAllDevices();
     });
+    const unlistenWorkspaces = listen<DeviceWorkspace[]>("workspaces-changed", ({ payload }) => {
+      setWorkspaces(payload);
+    });
+    const unlistenTab = getCurrentWindow().listen<string>("workspace-select-tab", ({ payload }) => {
+      if (payload === "serial") selectTab("serial");
+    });
+    const unlistenSettings = listen<AppSettings>("settings-changed", ({ payload }) => {
+      setSettings(payload); void i18n.changeLanguage(payload.language);
+    });
     const unlistenPlugins = listen("plugins-changed", () => { refreshPlugins(); });
 
     const unlistenAiSync = listen<AiSyncEventPayload>("ai-sync-event", (event) => {
+      if ((event.payload.workspace_id ?? null) !== activeWorkspaceId) return;
       const { source, action, status, message } = event.payload;
       appendLog(`[AI] ${action}: ${message}`);
       setSyncEvents((prev) => [
@@ -243,7 +257,7 @@ export default function App() {
       }
     });
 
-    const unlistenFlashLog = listen<{ stage: string; level: string; message: string }>(
+    const unlistenFlashLog = getCurrentWindow().listen<{ stage: string; level: string; message: string }>(
       "flash-log",
       (event) => {
         if (event.payload?.message) {
@@ -253,17 +267,25 @@ export default function App() {
       }
     );
 
-    const adbTimer = setInterval(() => {
+    const unlistenAdb = listen<AdbDevice[]>("discovered-adb-devices", ({ payload }) => {
+      if (activeWorkspaceId) applyAdbDevices(payload);
+    });
+    const adbTimer = activeWorkspaceId ? undefined : setInterval(() => {
       invoke<AdbDevice[]>("adb_list_devices")
-        .then(applyAdbDevices)
-        .catch(() => applyAdbDevices([]));
+        .catch(() => [])
+        .then(devices => { applyAdbDevices(devices); return getCurrentWindow().emit("discovered-adb-devices", devices); })
+        .catch(() => {});
     }, 3000);
 
     return () => {
       clearTimeout(fallbackTimer);
       clearTimeout(initScanTimer);
       clearInterval(adbTimer);
+      unlistenAdb.then(fn => fn());
       unlisten.then((fn) => fn());
+      unlistenWorkspaces.then((fn) => fn());
+      unlistenTab.then(fn => fn());
+      unlistenSettings.then(fn => fn());
       unlistenPlugins.then((fn) => fn());
       unlistenAiSync.then((fn) => fn());
       unlistenFlashLog.then((fn) => fn());
@@ -272,18 +294,18 @@ export default function App() {
 
   useEffect(() => {
     if (
-      activeTab.startsWith("ext:") &&
+      pluginsLoaded && activeTab.startsWith("ext:") &&
       !extensionTabs.some((ext) => ext.key === activeTab)
     ) {
-      setActiveTab("firmware");
+      selectTab(getFirstSidebarTab());
     }
-  }, [activeTab, extensionTabs]);
+  }, [activeTab, extensionTabs, pluginsLoaded]);
 
   const handleSelectAdbSerial = (next: string) => {
     const device = resolveAdbDevice(next, adbDevices);
     const target = adbSerialAmbiguous(next, adbDevices) ? `adb-ambiguous:${next}` : device ? adbDeviceKey(device) : next;
     setPreferredAdbTarget(target);
-    localStorage.setItem(STORAGE_ADB_SERIAL_KEY, target);
+    localStorage.setItem(workspaceKey("adb_target"), target);
   };
 
   const handleAdbRoot = async () => {
@@ -377,41 +399,59 @@ export default function App() {
     await saveSettings(next).catch(() => {});
   };
 
-  const handleSelectWorkspace = (id: string | null) => {
-    setActiveWorkspaceId(id);
-    if (id) {
-      localStorage.setItem("active_workspace_id", id);
-      const ws = workspaces.find((w) => w.id === id);
-      if (ws?.adb_serial) {
-        handleSelectAdbSerial(ws.adb_serial);
+  useEffect(() => {
+    void getCurrentWindow().setTitle("OpenixSuit-CE").catch(() => {});
+  }, []);
+
+  const handleSelectWorkspace = (id: string) => {
+    if ((id || null) === activeWorkspaceId) return;
+    void invoke("open_workspace_window", { id: id || null }).catch(error => message(String(error), { kind: "error" }));
+  };
+
+  const handleSaveWorkspace = async (ws: DeviceWorkspace, template?: DeviceWorkspace, configureLogs = false) => {
+    await invoke("workspace_upsert", { workspace: ws });
+    if (template) await copyWorkspaceLayout(template, ws);
+    if (configureLogs) localStorage.setItem(`workspace:${encodeURIComponent(ws.id)}:active_tab`, "serial");
+    if (!ws.id) {
+      if (activeWorkspaceId) await invoke("open_workspace_window", { id: null });
+      if (configureLogs) {
+        localStorage.setItem("active_tab", "serial");
+        await getCurrentWindow().emitTo("main", "workspace-select-tab", "serial");
       }
-    } else {
-      localStorage.removeItem("active_workspace_id");
+      return;
+    }
+    await invoke("open_workspace_window", { id: ws.id });
+    if (configureLogs) {
+      const label = "workspace-" + Array.from(new TextEncoder().encode(ws.id), n => n.toString(16).padStart(2, "0")).join("");
+      await getCurrentWindow().emitTo(label, "workspace-select-tab", "serial");
     }
   };
 
-  const handleSaveWorkspace = async (ws: DeviceWorkspace) => {
-    const exists = workspaces.some((w) => w.id === ws.id);
-    const next = exists
-      ? workspaces.map((w) => (w.id === ws.id ? ws : w))
-      : [...workspaces, ws];
-    await invoke("workspace_save", { workspaces: next });
-    setWorkspaces(next);
-    handleSelectWorkspace(ws.id);
-  };
-
   const handleDeleteWorkspace = async (id: string) => {
-    const next = workspaces.filter((w) => w.id !== id);
-    await invoke("workspace_save", { workspaces: next });
-    setWorkspaces(next);
-    if (activeWorkspaceId === id) {
-      handleSelectWorkspace(null);
+    if (!await ask(i18n.t("workspaceConnections.confirmRemove", { name: workspaces.find(item => item.id === id)?.name || id }), { kind: "warning" })) return;
+    try {
+      if (activeWorkspaceId === id) await invoke("open_workspace_window", { id: null });
+      await invoke("workspace_remove", { id });
+    } catch (error) {
+      await message(String(error), { title: i18n.t("logWorkspace.deleteFailed"), kind: "error" });
+      return;
     }
   };
 
   return (
     <div className="flex h-screen flex-col bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <TopBar
+        workspaceMenu={
+          <WorkspaceMenu
+            workspaces={workspaceList}
+            activeId={activeWorkspaceId ?? ""}
+            disabled={isFlashing || !workspacesLoaded}
+            select={handleSelectWorkspace}
+            configure={() => setWorkspaceModal({ open: true, editing: activeWorkspace })}
+            create={() => setWorkspaceModal({ open: true, editing: null })}
+            remove={() => { if (activeWorkspaceId) void handleDeleteWorkspace(activeWorkspaceId); }}
+          />
+        }
         felDevices={felDevices}
         adbDevices={adbDevices}
         selectedAdbTarget={selectedAdbTarget}
@@ -443,12 +483,6 @@ export default function App() {
           collapsed={collapsed}
           locked={isFlashing}
           extensionTabs={extensionTabs}
-          workspaces={workspaces}
-          activeWorkspaceId={activeWorkspaceId}
-          onSelectWorkspace={handleSelectWorkspace}
-          onAddWorkspace={() => setWorkspaceModal({ open: true, editing: null })}
-          onEditWorkspace={(ws) => setWorkspaceModal({ open: true, editing: ws })}
-          onDeleteWorkspace={handleDeleteWorkspace}
           onSelect={selectTab}
           onToggleCollapse={() => setCollapsed((c) => !c)}
         />
@@ -456,6 +490,7 @@ export default function App() {
           {visitedTabs.firmware && (
             <div className={activeTab === "firmware" ? "h-full" : "hidden"}>
               <FlashHub
+                workspace={activeWorkspace}
                 felDevices={felDevices}
                 isFlashing={isFlashing}
                 onFlashingChange={setIsFlashing}
@@ -463,10 +498,11 @@ export default function App() {
               />
             </div>
           )}
-          {(visitedTabs.serial || workspacesLoaded) && (
+          {workspacesLoaded && (!activeWorkspaceId || activeWorkspace) && (
             <div className={activeTab === "serial" ? "h-full" : "hidden"}>
               <SerialPage
                 activeWorkspace={activeWorkspace}
+                workspaces={workspaceList}
                 adbDevices={adbDevices}
                 selectedAdbSerial={selectedAdbSerial}
                 onRefreshDevices={refreshAllDevices}
@@ -476,7 +512,7 @@ export default function App() {
           )}
           {visitedTabs.debugger && (
             <div className={activeTab === "debugger" ? "h-full" : "hidden"}>
-              <EfelDebugger theme={effectiveTheme} onLog={appendLog} />
+              <EfelDebugger devices={felDevices} onScan={refreshAllDevices} theme={effectiveTheme} onLog={appendLog} />
             </div>
           )}
           {visitedTabs.adb && (
@@ -524,7 +560,7 @@ export default function App() {
           )}
           {visitedTabs.automation && (
             <div className={activeTab === "automation" ? "h-full" : "hidden"}>
-              <AutomationPage onLog={appendLog} />
+              <AutomationPage workspace={activeWorkspace} onLog={appendLog} />
             </div>
           )}
           {visitedTabs.ai && (
@@ -557,7 +593,9 @@ export default function App() {
       {workspaceModal.open && (
         <WorkspaceModal
           initial={workspaceModal.editing}
-          adbDevices={adbDevices}
+          workspaces={workspaces.filter(ws => ws.id)}
+          felDevices={allFelDevices}
+          adbDevices={allAdbDevices}
           onClose={() => setWorkspaceModal({ open: false, editing: null })}
           onSave={handleSaveWorkspace}
         />

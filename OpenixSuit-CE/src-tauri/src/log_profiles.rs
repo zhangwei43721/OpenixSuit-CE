@@ -1,9 +1,11 @@
 use crate::adb_log::device_command;
+use crate::log_history::LogOrigin;
 use crate::log_sessions::LogHighlightRule;
 use crate::serial::{SerialLineCoding, SerialOptions};
 use crate::state::{app_data_dir, load_json_or_default};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use crate::monitor::DeviceWorkspace;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,7 +18,11 @@ static PROFILES_LOCK: Mutex<()> = Mutex::new(());
 #[serde(deny_unknown_fields)]
 pub struct LogProfile {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_id: Option<String>,
     name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    connection_labels: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) sources: Vec<LogSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +91,69 @@ impl LogSource {
     }
 }
 
+impl LogProfile {
+    fn visit_targets(&mut self, mut visit: impl FnMut(String, bool, &mut String)) {
+        for source in &mut self.sources {
+            match source {
+                LogSource::Serial { label, port_name, .. } => visit(format!("source:{label}"), false, port_name),
+                LogSource::Adb { label, serial, .. } => visit(format!("source:{label}"), true, serial),
+            }
+        }
+        if let Some(bridge) = &mut self.bridge {
+            visit("bridge:first".into(), false, &mut bridge.first.port_name);
+            visit("bridge:second".into(), false, &mut bridge.second.port_name);
+        }
+    }
+
+    fn resolve_bindings(&mut self, workspace: Option<&DeviceWorkspace>) {
+        let bindings = self.connection_labels.clone();
+        self.visit_targets(|key, adb, value| {
+            if let Some(label) = bindings.get(&key) {
+                *value = workspace.and_then(|ws| {
+                    if adb { ws.adb_targets.iter().find(|s| &s.label == label).map(|s| &s.target) }
+                    else { ws.serial_ports.iter().find(|s| &s.label == label).map(|s| &s.port_name) }
+                }).cloned().unwrap_or_default();
+            }
+        });
+    }
+
+    fn copy_for(&self, source: &DeviceWorkspace, target: &DeviceWorkspace) -> Self {
+        let mut copy = self.clone();
+        copy.id = crate::monitor::workspaces::copied_id(&target.id, &self.id);
+        copy.workspace_id = Some(target.id.clone());
+        let mut bindings = self.connection_labels.clone();
+        copy.visit_targets(|key, adb, value| {
+            if !value.is_empty() {
+                let label = if adb {
+                    source.adb_targets.iter().find(|s| &s.target == value).map(|s| &s.label)
+                } else {
+                    source.serial_ports.iter().find(|s| &s.port_name == value).map(|s| &s.label)
+                };
+                if let Some(label) = label { bindings.insert(key, label.clone()); }
+            }
+            value.clear();
+        });
+        copy.connection_labels = bindings;
+        copy
+    }
+}
+
+pub(crate) fn copy_profiles(app: &AppHandle, source: &DeviceWorkspace, target: &DeviceWorkspace) -> Result<(), String> {
+    let _guard = PROFILES_LOCK.lock().map_err(|e| e.to_string())?;
+    let path = profiles_path()?;
+    let mut profiles: Vec<LogProfile> = load_json_or_default(&path)?;
+    let copies: Vec<_> = profiles.iter().filter(|p| p.workspace_id.as_ref() == Some(&source.id))
+        .map(|p| p.copy_for(source, target))
+        .filter(|copy| !profiles.iter().any(|p| p.id == copy.id))
+        .collect();
+    if !copies.is_empty() {
+        profiles.extend(copies);
+        write_profiles(&path, &profiles)?;
+        let _ = app.emit("log-profiles-changed", &target.id);
+    }
+    Ok(())
+}
+
 fn require_value(field: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() || value.contains('\0') {
         return Err(format!("{field} must be nonempty and contain no NUL bytes"));
@@ -93,6 +162,41 @@ fn require_value(field: &str, value: &str) -> Result<(), String> {
 }
 
 impl LogProfile {
+    // 已配置采集通道时，互转用同一份线路参数；独立两端的旧预设仍可载入。
+    fn sync_bridge_channels(&mut self) {
+        let Some(bridge) = &mut self.bridge else { return };
+        for endpoint in [&mut bridge.first, &mut bridge.second] {
+            let by_port = self.sources.iter().find(|source|
+                matches!(source, LogSource::Serial { port_name, .. } if !port_name.is_empty() && *port_name == endpoint.port_name));
+            let source = by_port.or_else(|| self.sources.iter().find(|source|
+                matches!(source, LogSource::Serial { label, .. } if *label == endpoint.label)));
+            if let Some(LogSource::Serial { label, port_name, baud_rate, line_coding, .. }) = source {
+                endpoint.label.clone_from(label);
+                endpoint.port_name.clone_from(port_name);
+                endpoint.baud_rate = *baud_rate;
+                endpoint.line_coding.clone_from(line_coding);
+            }
+        }
+    }
+
+    pub(crate) fn origin(
+        &self,
+        origin: Option<LogOrigin>,
+        channel: &str,
+    ) -> Result<LogOrigin, String> {
+        let mut origin = origin.unwrap_or_default();
+        if self.workspace_id.is_some()
+            && origin.workspace_id.is_some()
+            && self.workspace_id != origin.workspace_id
+        {
+            return Err("Profile belongs to another workspace".into());
+        }
+        origin.workspace_id = origin.workspace_id.or_else(|| self.workspace_id.clone());
+        origin.profile_id = Some(self.id.clone());
+        origin.profile_name = Some(self.name.clone());
+        origin.resolve(channel)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         require_value("Profile id", &self.id)?;
         if self.id != self.id.trim() {
@@ -193,10 +297,38 @@ fn profiles_path() -> Result<PathBuf, String> {
 
 #[tauri::command]
 pub fn log_profiles_list() -> Result<Vec<LogProfile>, String> {
-    load_json_or_default(&profiles_path()?)
+    let mut profiles: Vec<LogProfile> = load_json_or_default(&profiles_path()?)?;
+    let workspaces = if profiles.iter().any(|p| !p.connection_labels.is_empty()) {
+        crate::monitor::workspace_list()?
+    } else { Vec::new() };
+    for profile in &mut profiles {
+        if !profile.connection_labels.is_empty() {
+            let ws = workspaces.iter().find(|ws| Some(&ws.id) == profile.workspace_id.as_ref());
+            profile.resolve_bindings(ws);
+        }
+        profile.sync_bridge_channels();
+    }
+    Ok(profiles)
 }
 
-pub(crate) fn save_profile(app: &AppHandle, profile: LogProfile) -> Result<LogProfile, String> {
+pub(crate) fn save_profile(app: &AppHandle, mut profile: LogProfile) -> Result<LogProfile, String> {
+    if !profile.connection_labels.is_empty() {
+        let workspace = crate::monitor::workspace_list()?.into_iter()
+            .find(|ws| Some(&ws.id) == profile.workspace_id.as_ref());
+        if let Some(ws) = workspace {
+            let mut bindings = std::mem::take(&mut profile.connection_labels);
+            profile.visit_targets(|key, adb, value| {
+                if value.is_empty() { return; }
+                let label = if adb { ws.adb_targets.iter().find(|s| &s.target == value).map(|s| &s.label) }
+                    else { ws.serial_ports.iter().find(|s| &s.port_name == value).map(|s| &s.label) };
+                if let Some(label) = label { bindings.insert(key, label.clone()); }
+                else { bindings.remove(&key); }
+            });
+            profile.connection_labels = bindings;
+        }
+    }
+    profile.sync_bridge_channels();
+    profile.validate()?;
     let saved = upsert_profile(&profiles_path()?, profile)?;
     let _ = app.emit("log-profiles-changed", &saved.id);
     Ok(saved)
@@ -204,7 +336,6 @@ pub(crate) fn save_profile(app: &AppHandle, profile: LogProfile) -> Result<LogPr
 
 #[tauri::command]
 pub async fn log_profile_save(app: AppHandle, profile: LogProfile) -> Result<LogProfile, String> {
-    profile.validate()?;
     tauri::async_runtime::spawn_blocking(move || save_profile(&app, profile))
         .await
         .map_err(|error| error.to_string())?
@@ -217,6 +348,27 @@ pub(crate) fn get_profile(id: &str) -> Result<LogProfile, String> {
         .ok_or_else(|| format!("Log profile '{id}' not found"))
 }
 
+pub(crate) fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
+    let _guard = PROFILES_LOCK.lock().map_err(|e| e.to_string())?;
+    let path = profiles_path()?;
+    let mut profiles: Vec<LogProfile> = load_json_or_default(&path)?;
+    let index = profiles
+        .iter()
+        .position(|p| p.id == id)
+        .ok_or("Unknown log profile")?;
+    profiles.remove(index);
+    write_profiles(&path, &profiles)?;
+    let _ = app.emit("log-profiles-changed", id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn log_profile_delete(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || delete_profile(&app, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn upsert_profile(path: &PathBuf, profile: LogProfile) -> Result<LogProfile, String> {
     let _guard = PROFILES_LOCK
         .lock()
@@ -226,11 +378,19 @@ fn upsert_profile(path: &PathBuf, profile: LogProfile) -> Result<LogProfile, Str
         .iter_mut()
         .find(|candidate| candidate.id == profile.id)
     {
+        if existing.workspace_id != profile.workspace_id {
+            return Err("Another workspace already owns this profile ID".into());
+        }
         *existing = profile.clone();
     } else {
         profiles.push(profile.clone());
     }
 
+    write_profiles(path, &profiles)?;
+    Ok(profile)
+}
+
+fn write_profiles(path: &PathBuf, profiles: &[LogProfile]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -248,7 +408,7 @@ fn upsert_profile(path: &PathBuf, profile: LogProfile) -> Result<LogProfile, Str
         let _ = fs::remove_file(&temporary);
         return Err(format!("Failed to update log profiles: {error}"));
     }
-    Ok(profile)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -357,6 +517,21 @@ mod tests {
     }
 
     #[test]
+    fn bridge_with_a_configured_channel_uses_the_channel_settings() {
+        let mut profile: LogProfile=serde_json::from_value(json!({
+            "id":"bench","name":"Bench",
+            "sources":[{"type":"serial","label":"Main","port_name":"COM4","baud_rate":1500000}],
+            "bridge":{"first":{"label":"Main","port_name":"COM3","baud_rate":115200},
+                "second":{"label":"Peer","port_name":"COM5","baud_rate":9600}}
+        })).unwrap();
+        profile.sync_bridge_channels();
+        profile.validate().unwrap();
+        let bridge=profile.bridge.unwrap();
+        assert_eq!((&bridge.first.port_name,bridge.first.baud_rate),(&"COM4".to_owned(),1500000));
+        assert_eq!(bridge.second.baud_rate,9600);
+    }
+
+    #[test]
     fn accepts_bridge_only_profiles_and_rejects_an_endpoint_reused_as_its_peer() {
         let mut profile: LogProfile = serde_json::from_value(json!({
             "id": "bridge",
@@ -372,5 +547,41 @@ mod tests {
         let bridge = profile.bridge.as_mut().unwrap();
         bridge.second.port_name = bridge.first.port_name.clone();
         assert!(profile.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn copied_profile_remaps_when_previously_unbound_slots_are_bound() {
+        let src: DeviceWorkspace = serde_json::from_value(json!({
+            "id":"A", "adb_targets":[{"label":"SOC","target":"adbA"}],
+            "serial_ports":[{"label":"port","port_name":"COM3","baud_rate":115200}]
+        })).unwrap();
+        let mut dst: DeviceWorkspace = serde_json::from_value(json!({
+            "id":"B", "adb_targets":[{"label":"SOC","target":""}],
+            "serial_ports":[{"label":"port","port_name":"","baud_rate":115200}]
+        })).unwrap();
+        let original: LogProfile = serde_json::from_value(json!({
+            "id":"logs","name":"debug","sources":[
+                {"type":"adb","label":"Kernel","serial":"adbA","command":"dmesg -w"},
+                {"type":"serial","label":"Console","port_name":"COM3","baud_rate":115200}
+            ]
+        })).unwrap();
+        let mut copy = original.copy_for(&src, &dst);
+        assert_ne!(copy.id, original.id);
+        copy.resolve_bindings(Some(&dst));
+        assert_eq!(serde_json::to_value(&copy).unwrap()["sources"][0]["serial"], "");
+        dst.adb_targets[0].target = "adbB".into();
+        dst.serial_ports[0].port_name = "COM7".into();
+        copy.resolve_bindings(Some(&dst));
+        let result = serde_json::to_value(&copy).unwrap();
+        assert_eq!(result["sources"][0]["serial"], "adbB");
+        assert_eq!(result["sources"][0]["command"], "dmesg -w");
+        assert_eq!(result["sources"][1]["port_name"], "COM7");
+        copy.validate().unwrap();
     }
 }

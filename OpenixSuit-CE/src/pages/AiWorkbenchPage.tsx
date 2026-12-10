@@ -1,3 +1,4 @@
+import { windowWorkspaceId } from "../workspaceWindow";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -40,6 +41,7 @@ function buildIncidentPrompt(inc: IncidentReport): string {
   return [
     `请基于 ${SKILL_PATH} 的 OpenixSuit-CE CLI 规范协助排查以下设备异常：`,
     "",
+    inc.workspace_id ? `- 设备工作区: ${inc.workspace_id}` : "",
     `- 触发规则: ${inc.rule_name} (${inc.rule_id})`,
     `- 串口设备: ${inc.port_name || "N/A"} (Session: ${inc.session_id || "N/A"})`,
     `- 触发时间: ${new Date(inc.created_at * 1000).toLocaleString()}`,
@@ -54,7 +56,7 @@ function buildIncidentPrompt(inc: IncidentReport): string {
     inc.log_tail.join("\n") || "(no serial tail captured)",
     "```",
     "",
-    "如需要进一步获取设备状态、读取日志或执行电源循环，请直接调用 `openixsuit-ce ai ...` CLI 命令。",
+    "如需要进一步获取设备状态、读取日志或执行电源循环，请通过 openixsuit-ai CLI 指定此工作区和目标设备。",
   ]
     .filter(Boolean)
     .join("\n");
@@ -87,12 +89,12 @@ export function AiWorkbenchPage({ syncEvents, onLog }: AiWorkbenchPageProps) {
   const loadIncidents = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await invoke<IncidentReport[]>("trigger_list_incidents");
+      const list = await invoke<IncidentReport[]>("trigger_list_incidents", { workspaceId: windowWorkspaceId() });
       setIncidents(Array.isArray(list) ? list : []);
       if (Array.isArray(list) && list.length > 0) {
         const saved = await invoke<Record<string, IncidentAnalysisRecord>>(
           "incident_analysis_results",
-          { incidentIds: list.map((incident) => incident.id) }
+          { workspaceId: windowWorkspaceId(), incidentIds: list.map((incident) => incident.id) }
         );
         setAnalyses((current) => {
           const merged = { ...current };
@@ -119,7 +121,7 @@ export function AiWorkbenchPage({ syncEvents, onLog }: AiWorkbenchPageProps) {
 
   useEffect(() => {
     const unlistenIncident = listen<IncidentReport>("trigger-fired", (event) => {
-      if (event.payload) {
+      if (event.payload && (event.payload.workspace_id ?? null) === windowWorkspaceId()) {
         setIncidents((prev) => [
           event.payload,
           ...prev.filter((incident) => incident.id !== event.payload.id),
@@ -128,7 +130,7 @@ export function AiWorkbenchPage({ syncEvents, onLog }: AiWorkbenchPageProps) {
     });
     const unlistenAnalysis = listen<IncidentAnalysisRecord>("incident-analysis-updated", (event) => {
       const analysis = event.payload;
-      setAnalyses((current) => ({ ...current, [analysis.incident_id]: analysis }));
+      if ((analysis.workspace_id ?? null) === windowWorkspaceId()) setAnalyses((current) => ({ ...current, [analysis.incident_id]: analysis }));
     });
     return () => {
       unlistenIncident.then((unlisten) => unlisten());
@@ -151,7 +153,7 @@ export function AiWorkbenchPage({ syncEvents, onLog }: AiWorkbenchPageProps) {
 
   const handleClearIncidents = async () => {
     try {
-      await invoke("trigger_clear_incidents");
+      await invoke("trigger_clear_incidents", { workspaceId: windowWorkspaceId() });
       setIncidents([]);
       setAnalyses({});
       onLog(isEn ? "Cleared incidents" : "已清空异常事件");

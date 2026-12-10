@@ -87,8 +87,8 @@ pub(super) enum PluginCommand {
     ProviderStop { session_id: String },
 }
 
-pub(super) fn run(addr: &str, command: PluginCommand) -> ExitCode {
-    let result = execute(addr, command);
+pub(super) fn run(addr: &str, command: PluginCommand, workspace: Option<&str>) -> ExitCode {
+    let result = execute(addr, command, workspace);
     let (success, envelope) = match result {
         Ok(envelope) => (envelope["ok"] == true, envelope),
         Err(error) => (false, json!({"ok":false,"error":error})),
@@ -104,7 +104,7 @@ pub(super) fn run(addr: &str, command: PluginCommand) -> ExitCode {
     }
 }
 
-fn execute(addr: &str, command: PluginCommand) -> Result<Value, String> {
+fn execute(addr: &str, command: PluginCommand, workspace: Option<&str>) -> Result<Value, String> {
     let (action, args) = match command {
         PluginCommand::Validate { path } => {
             return Ok(json!({"ok":true,"data":packages::validate(&path)?}));
@@ -167,7 +167,7 @@ fn execute(addr: &str, command: PluginCommand) -> Result<Value, String> {
     let (_, result) = send_http(
         addr,
         "POST",
-        "/api/plugin",
+        &super::add_workspace("/api/plugin".into(), workspace),
         Some(json!({"action":action,"args":args})),
     )?;
     Ok(result)

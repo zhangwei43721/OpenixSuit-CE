@@ -43,6 +43,7 @@ fn build_prompt(report: &IncidentReport, english: bool) -> String {
         })
         .map_or(0, |idx| idx + 1);
     let incident = json!({
+        "workspace_id": report.workspace_id,
         "rule": report.rule_name,
         "port": report.port_name,
         "matches": report.matched_text,

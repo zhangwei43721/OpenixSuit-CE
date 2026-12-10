@@ -1,10 +1,15 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import type { LogProfile } from "../types/workbench";
 
 interface LogProfileControlsProps {
+  workspaceId: string;
+  appliedId?: string;
+  onSaved: (profile: LogProfile) => void;
+  onDeleted: (id: string) => void;
   onLoad: (profile: LogProfile) => void;
   onLog: (message: string) => void;
   snapshot: () => Pick<LogProfile, "sources" | "bridge"> | null;
@@ -13,12 +18,13 @@ interface LogProfileControlsProps {
 const CAPTURE_PROFILE_KEY = "openix_selected_capture_profile";
 
 export function LogProfileControls({
-  onLoad, onLog, snapshot,
+  workspaceId, appliedId, onSaved, onDeleted, onLoad, onLog, snapshot,
 }: LogProfileControlsProps) {
   const { t } = useTranslation();
   const [profiles, setProfiles] = useState<LogProfile[]>([]);
+  const selectedKey = workspaceId ? `${CAPTURE_PROFILE_KEY}:${workspaceId}` : CAPTURE_PROFILE_KEY;
   const [selectedId, setSelectedId] = useState(() =>
-    localStorage.getItem(CAPTURE_PROFILE_KEY) ?? ""
+    appliedId || localStorage.getItem(selectedKey) || ""
   );
   const [showDetails, setShowDetails] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -37,7 +43,7 @@ export function LogProfileControls({
   const bridge = selectedProfile?.bridge;
 
   useEffect(() => {
-    if (selectedProfile) localStorage.setItem(CAPTURE_PROFILE_KEY, selectedProfile.id);
+    if (selectedProfile) localStorage.setItem(selectedKey, selectedProfile.id);
   }, [selectedProfile]);
 
   useEffect(() => {
@@ -46,7 +52,8 @@ export function LogProfileControls({
     const refresh = async () => {
       const request = ++revision;
       try {
-        const list = await invoke<LogProfile[]>("log_profiles_list");
+        const all = await invoke<LogProfile[]>("log_profiles_list");
+        const list = all.filter((profile) => !profile.workspace_id || profile.workspace_id === workspaceId);
         if (!mounted || request !== revision) return;
         setProfiles(list);
         setSelectedId((current) => list.some((profile) => profile.id === current) ? current : list[0]?.id ?? "");
@@ -97,6 +104,7 @@ export function LogProfileControls({
       id: `logs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       ...existing,
       ...draft,
+      workspace_id: existing ? existing.workspace_id : workspaceId || null,
       name: name.trim(),
     };
     try {
@@ -105,6 +113,7 @@ export function LogProfileControls({
         ? previous.map((entry) => entry.id === saved.id ? saved : entry)
         : [...previous, saved]);
       setSelectedId(saved.id);
+      onSaved(saved);
       dialog.current?.close();
       onLog(t("multiLog.profiles.saved", { name: saved.name }));
     } catch (error) {
@@ -162,6 +171,15 @@ export function LogProfileControls({
           >
             {t("multiLog.profiles.apply")}
           </button>
+          <button type="button" className="ui-btn-secondary whitespace-nowrap px-2.5 py-1"
+            onClick={async () => {
+              if (!await confirm(t("logWorkspace.deleteProfileConfirm", { name: selectedProfile.name }))) return;
+              try {
+                await invoke("log_profile_delete", { id: selectedProfile.id });
+                onDeleted(selectedProfile.id);
+                setShowDetails(false);
+              } catch (error) { setApplyError(String(error)); }
+            }}>{t("logWorkspace.deleteProfile")}</button>
           {showDetails && (
             <section
               aria-label={t("multiLog.profiles.details")}

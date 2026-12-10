@@ -1,11 +1,11 @@
 use crate::state::{epoch_ms, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -13,6 +13,12 @@ use tokio::sync::oneshot;
 pub(crate) enum LogUiAction {
     Get,
     PaneSet,
+    PaneAdd,
+    PaneCopy,
+    PaneRemove,
+    PaneStart,
+    PaneStop,
+    ProfileLoad,
     LayoutSet,
     BridgeSet,
     HighlightSet,
@@ -35,10 +41,25 @@ struct RequestEvent {
 
 type Reply = Result<Value, String>;
 
-#[derive(Default)]
 pub(crate) struct LogUiBroker {
+    ready: tokio::sync::watch::Sender<HashSet<String>>,
     sequence: AtomicU64,
     replies: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
+}
+
+impl Default for LogUiBroker {
+    fn default() -> Self {
+        Self {
+            ready: tokio::sync::watch::channel(HashSet::new()).0,
+            sequence: AtomicU64::new(0),
+            replies: Mutex::default(),
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn log_ui_ready(window: tauri::Window, state: State<'_, AppState>) {
+    state.log_ui.ready.send_modify(|labels| { labels.insert(window.label().into()); });
 }
 
 // 请求取消、发布失败和超时都通过同一处释放等待项。
@@ -81,13 +102,32 @@ impl LogUiBroker {
     }
 
     pub(crate) async fn request(&self, app: &AppHandle, request: LogUiRequest) -> Reply {
+        let timeout = match request.action {
+            LogUiAction::PaneStart | LogUiAction::PaneStop | LogUiAction::PaneRemove => Duration::from_secs(60),
+            _ => Duration::from_secs(5),
+        };
+        let label = match request.params.get("workspace_id") {
+            None | Some(Value::Null) => "main".to_owned(),
+            Some(Value::String(id)) if id.is_empty() => "main".to_owned(),
+            Some(Value::String(id)) => crate::workspace_window::label(id),
+            Some(_) => return Err("workspace_id must be a string".into()),
+        };
+        let mut ready = self.ready.subscribe();
+        if app.get_webview_window(&label).is_none() {
+            self.ready.send_modify(|labels| { labels.remove(&label); });
+            let id = request.params.get("workspace_id").and_then(Value::as_str).map(str::to_owned);
+            crate::workspace_window::open_workspace_window(app.clone(), id, Some(true)).await?;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), ready.wait_for(|set| set.contains(&label)))
+            .await.map_err(|_| "Log workspace window did not finish loading".to_string())?
+            .map_err(|error| error.to_string())?;
         let (pending, receiver) = self.begin()?;
-        app.emit_to("main", "log-ui-request", RequestEvent {
+        app.emit_to(label.as_str(), "log-ui-request", RequestEvent {
             id: pending.id.clone(),
             action: request.action,
             params: request.params,
         }).map_err(|error| format!("Failed to send log settings to the desktop: {error}"))?;
-        tokio::time::timeout(Duration::from_secs(5), receiver)
+        tokio::time::timeout(timeout, receiver)
             .await
             .map_err(|_| "The desktop did not acknowledge the log settings request".to_string())?
             .map_err(|_| "The desktop closed the log settings request".to_string())?

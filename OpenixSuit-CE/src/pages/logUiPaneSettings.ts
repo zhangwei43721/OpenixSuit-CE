@@ -6,7 +6,7 @@ type JsonObject = Record<string, unknown>;
 
 export interface LogUiRequest {
   id: string;
-  action: "get" | "pane-set" | "layout-set" | "bridge-set" | "highlight-set";
+  action: "get" | "pane-set" | "layout-set" | "bridge-set" | "highlight-set" | "pane-add" | "pane-copy" | "pane-remove" | "pane-start" | "pane-stop" | "profile-load";
   params: unknown;
 }
 
@@ -74,6 +74,8 @@ function updateLineCoding(value: unknown, current: SerialLineCoding): SerialLine
 export function paneSettings(pane: SerialPaneState) {
   return {
     pane_id: pane.paneId,
+    workspace_id: pane.workspaceId || null,
+    profile_id: pane.profileId ?? null,
     session_id: pane.sessionId,
     active: pane.connected,
     connecting: pane.connecting,

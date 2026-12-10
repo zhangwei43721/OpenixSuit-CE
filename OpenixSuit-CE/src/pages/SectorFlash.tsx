@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { save } from "@tauri-apps/plugin-dialog";
 import { Check, Edit2, Plus, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -8,7 +8,7 @@ import { SharedImageInspectResult, SharedPartitionEntry } from "./FlashHub";
 import { LogMarkedText } from "../utils/ansi";
 
 export function SectorFlash({
-  active = true,
+  active = true, felDevices,
   firmwarePath,
   inspectInfo,
   isFlashing,
@@ -16,12 +16,14 @@ export function SectorFlash({
   onLog,
 }: {
   active?: boolean;
+  felDevices: { id: string }[];
   firmwarePath: string;
   inspectInfo: SharedImageInspectResult | null;
   isFlashing: boolean;
   onFlashingChange: (v: boolean) => void;
   onLog: (msg: string) => void;
 }) {
+  const deviceId = felDevices.length === 1 ? felDevices[0].id : "";
   const { t } = useTranslation();
   const [partitions, setPartitions] = useState<SharedPartitionEntry[]>([]);
   const [alignSectors, setAlignSectors] = useState(128);
@@ -49,11 +51,11 @@ export function SectorFlash({
   };
 
   useEffect(() => {
-    const unlistenProgress = listen<{ partition: string; percent: number }>("flash-progress", (e) => {
+    const unlistenProgress = getCurrentWindow().listen<{ partition: string; percent: number }>("flash-progress", (e) => {
       if (!active) return;
       setProgress({ partition: e.payload.partition, percent: e.payload.percent });
     });
-    const unlistenLog = listen<{ stage: string; level: string; message: string }>(
+    const unlistenLog = getCurrentWindow().listen<{ stage: string; level: string; message: string }>(
       "flash-log",
       (e) => {
         if (!active || !e.payload?.message) return;
@@ -127,13 +129,14 @@ export function SectorFlash({
   };
 
   const flashPartitions = async () => {
-    if (partitions.length === 0 || !firmwarePath) return;
+    if (!deviceId || partitions.length === 0 || !firmwarePath) return;
     onFlashingChange(true);
     setErrorMsg(null);
     setProgress(null);
     log("开始按编辑后的 MBR 扇区表刷写到设备...");
     try {
       await invoke("flash_custom_mbr_layout", {
+        deviceId,
         firmwarePath,
         partitions,
         includeCopies,
@@ -225,7 +228,7 @@ export function SectorFlash({
             )}
             <div className="flex gap-2 pt-1">
               <button
-                disabled={isFlashing || partitions.length === 0 || !firmwarePath}
+                disabled={!deviceId || isFlashing || partitions.length === 0 || !firmwarePath}
                 onClick={flashPartitions}
                 className="ui-btn-success flex-1 py-2"
               >

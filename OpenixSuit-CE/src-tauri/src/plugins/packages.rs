@@ -156,6 +156,8 @@ pub(crate) struct Installed {
     pub(crate) bindings: BTreeMap<String, Binding>,
     #[serde(default)]
     pub(crate) source: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    workspace_configs: BTreeMap<String, Config>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -794,10 +796,27 @@ pub(crate) fn install(source: &Path, origin: Option<String>) -> Result<Installed
             if process_declared && (version_changed || package_changed || expanded) {
                 old.enabled = false;
             }
+            for config in old.workspace_configs.values_mut() {
+                if let Some(grants) = config.grants.as_mut() {
+                    grants.retain(|g| {
+                        m.permissions.contains(g)
+                            && !(g == "process.execute"
+                                && (version_changed || package_changed || expanded))
+                    });
+                }
+                if process_declared && (version_changed || package_changed || expanded) {
+                    config.enabled = Some(false);
+                }
+                config.settings = Some(normalize_saved_values(
+                    &m.settings,
+                    config.settings.take().unwrap_or_default(),
+                )?);
+            }
             old.source = origin.clone();
             old
         } else {
             Installed {
+                workspace_configs: BTreeMap::new(),
                 manifest: m.clone(),
                 enabled: false,
                 grants: vec![],
@@ -837,11 +856,36 @@ pub(crate) fn install(source: &Path, origin: Option<String>) -> Result<Installed
     result
 }
 
-pub(crate) fn configure(id: &str, config: Config) -> Result<Installed, String> {
+impl Installed {
+    pub(super) fn scoped(mut self, workspace: Option<&str>) -> Self {
+        if let Some(workspace) = workspace {
+            let config = self.workspace_configs.remove(workspace).unwrap_or_default();
+            self.enabled = config.enabled.unwrap_or(false);
+            self.grants = config.grants.unwrap_or_default();
+            self.settings = config.settings.unwrap_or_else(|| {
+                self.manifest
+                    .settings
+                    .iter()
+                    .filter_map(|f| Some((f.id.clone(), f.default.clone()?)))
+                    .collect()
+            });
+            self.bindings = config.bindings.unwrap_or_default();
+        }
+        self.workspace_configs.clear();
+        self
+    }
+}
+
+pub(crate) fn configure(
+    id: &str,
+    config: Config,
+    workspace: Option<&str>,
+) -> Result<Installed, String> {
     let mut state = read_state()?;
-    let mut item = state
+    let original = state
         .remove(id)
         .ok_or_else(|| format!("插件不存在: {id}"))?;
+    let mut item = original.clone().scoped(workspace);
     if let Some(en) = config.enabled {
         item.enabled = en;
     }
@@ -873,7 +917,24 @@ pub(crate) fn configure(id: &str, config: Config) -> Result<Installed, String> {
         }
         item.bindings = bindings;
     }
-    state.insert(id.to_string(), item.clone());
+    let mut saved = original;
+    if let Some(workspace) = workspace {
+        saved.workspace_configs.insert(
+            workspace.to_string(),
+            Config {
+                enabled: Some(item.enabled),
+                grants: Some(item.grants.clone()),
+                settings: Some(item.settings.clone()),
+                bindings: Some(item.bindings.clone()),
+            },
+        );
+    } else {
+        saved.enabled = item.enabled;
+        saved.grants.clone_from(&item.grants);
+        saved.settings.clone_from(&item.settings);
+        saved.bindings.clone_from(&item.bindings);
+    }
+    state.insert(id.to_string(), saved);
     write_state(&state)?;
     Ok(item)
 }
@@ -1086,4 +1147,41 @@ pub(crate) async fn stage_github(
         path: tmp,
         origin: format!("github:{owner}/{name}@{tag}#asset={asset_id}"),
     })
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn one_package_keeps_independent_workspace_configuration() {
+        let mut package: Installed = serde_json::from_value(serde_json::json!({
+            "manifest": {"id":"example", "name":"Example", "version":"1.0.0",
+                "settings":[{"id":"channel","label":"Channel","type":"text","default":"default"}]},
+            "enabled":true,"grants":["logs.read"],"bindings":{},"settings":{"channel":"legacy"}
+        }))
+        .unwrap();
+        package.workspace_configs.insert(
+            "a".into(),
+            Config {
+                enabled: Some(true),
+                grants: Some(vec!["devices.read".into()]),
+                settings: Some(Map::from_iter([("channel".into(), Value::from("A"))])),
+                bindings: None,
+            },
+        );
+        let old = package.clone().scoped(None);
+        let a = package.clone().scoped(Some("a"));
+        let b = package.scoped(Some("b"));
+        assert!(old.enabled && a.enabled && !b.enabled);
+        assert_eq!(old.settings["channel"], "legacy");
+        assert_eq!(a.settings["channel"], "A");
+        assert_eq!(a.grants, ["devices.read"]);
+        assert_eq!(b.settings["channel"], "default");
+        assert!(b.grants.is_empty());
+        assert!(serde_json::to_value(a)
+            .unwrap()
+            .get("workspace_configs")
+            .is_none());
+    }
 }

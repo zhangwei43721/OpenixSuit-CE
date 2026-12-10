@@ -1,3 +1,4 @@
+import { windowWorkspaceId } from "../workspaceWindow";
 import { useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -18,7 +19,7 @@ type Perform = (label: string, operation: () => Promise<unknown>) => Promise<boo
 const PACKAGE_FILTERS = [{ name: "Openix Plugin", extensions: ["oixplugin", "zip"] }];
 
 function request<T>(action: string, args: Record<string, unknown>) {
-  return invoke<T>("plugin_request", { action, args });
+  return invoke<T>("plugin_request", { action, args: { ...args, workspace_id: windowWorkspaceId() } });
 }
 
 function bindingFields(plugin: InstalledPlugin) {

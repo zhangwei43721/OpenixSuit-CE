@@ -1,3 +1,4 @@
+import { windowWorkspaceId } from "../workspaceWindow";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
@@ -7,7 +8,7 @@ interface AnalysisSettings {
   codex_path: string;
 }
 
-export type IncidentAnalysisRecord = { incident_id: string } & (
+export type IncidentAnalysisRecord = { incident_id: string; workspace_id?: string } & (
   | { status: "queued" | "running" }
   | { status: "completed"; output: string }
   | { status: "failed"; error: string }
@@ -21,7 +22,7 @@ export function IncidentAnalysisOptions() {
 
   useEffect(() => {
     let active = true;
-    invoke<AnalysisSettings>("incident_analysis_settings").then(
+    invoke<AnalysisSettings>("incident_analysis_settings", { workspaceId: windowWorkspaceId() }).then(
       (loaded) => {
         if (active) setSettings(loaded);
       },
@@ -39,7 +40,7 @@ export function IncidentAnalysisOptions() {
     setSaving(true);
     setFeedback(null);
     try {
-      const saved = await invoke<AnalysisSettings>("incident_analysis_save_settings", { settings });
+      const saved = await invoke<AnalysisSettings>("incident_analysis_save_settings", { settings, workspaceId: windowWorkspaceId() });
       setSettings(saved);
       setFeedback({ error: false, text: t("incidentAnalysis.saved") });
     } catch (error) {

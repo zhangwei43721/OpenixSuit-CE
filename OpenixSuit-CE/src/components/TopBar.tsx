@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2, Power, RefreshCw, RotateCw, Shield, Zap } from "lucide-react";
 
@@ -44,6 +44,7 @@ export function adbSerialAmbiguous(value: string, devices: readonly AdbDevice[])
 }
 
 interface TopBarProps {
+  workspaceMenu: ReactNode;
   felDevices: FelDevice[];
   adbDevices: AdbDevice[];
   selectedAdbTarget: string;
@@ -61,6 +62,7 @@ interface TopBarProps {
 }
 
 export function TopBar({
+  workspaceMenu,
   felDevices,
   adbDevices,
   selectedAdbTarget,
@@ -92,6 +94,7 @@ export function TopBar({
   const exitAcknowledged = exitResult === "success";
   const selectedDevice = resolveAdbDevice(selectedAdbTarget, adbDevices);
   const adbReady = adbDeviceOnline(selectedDevice);
+  const canSelectAdbTarget = adbDevices.length > 1 || (adbDevices.length === 1 && !selectedDevice);
 
   const openExitDialog = () => {
     setExitDeviceId(fesDevices.length === 1 ? fesDevices[0].id : "");
@@ -131,9 +134,10 @@ export function TopBar({
         };
 
   return (
-    <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900">
+    <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-200 bg-white px-4 py-1.5 dark:border-slate-800 dark:bg-slate-900">
       <div className="flex min-w-0 items-center gap-3">
         <span className="shrink-0 font-semibold tracking-tight">{t("appTitle")}</span>
+        {workspaceMenu}
         <span className={`whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium ${leftBadge.cls}`}>
           {leftBadge.text}
         </span>
@@ -148,9 +152,8 @@ export function TopBar({
         )}
       </div>
 
-      {/* 全局设备控制条：统一管理 ADB 设备选择、刷新、Root、切烧录模式 */}
       <div className="flex shrink-0 items-center gap-2 text-xs">
-        {adbDevices.length > 0 ? (
+        {canSelectAdbTarget && (
           <select
             value={selectedAdbTarget}
             disabled={switchingEfex}
@@ -170,10 +173,6 @@ export function TopBar({
               </option>
             ))}
           </select>
-        ) : (
-          <span className="rounded-lg border border-slate-200 bg-slate-100 px-2.5 py-1.5 text-slate-500 dark:border-slate-800 dark:bg-slate-800 dark:text-slate-400">
-            {t("status.noAdb")}
-          </span>
         )}
 
         <button

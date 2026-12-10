@@ -1,6 +1,6 @@
 use super::boot_check::{self, PostFlashVerificationReport, PostFlashVerificationRequest};
 use super::execute_openix_flash_with_outcome;
-use crate::state::{emit_ai_sync, AppState};
+use crate::state::{emit_task_sync, AppState, BusyGuard};
 use libefex::Context;
 use openixcli::firmware::OpenixPacker;
 use openixcli::flash::{
@@ -8,7 +8,6 @@ use openixcli::flash::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Clone, Deserialize)]
@@ -190,23 +189,33 @@ fn verify_usb_path(selector: DeviceSelector, adb_target: &str) -> Result<(), Str
 pub(crate) async fn run(
     app: &AppHandle,
     state: &AppState,
+    owner: &str,
     source: &str,
     options: StandardFlashOptions,
 ) -> Result<StandardFlashResult, String> {
     if options.confirm_plan.as_deref().is_none_or(str::is_empty) {
         return Err("请先预览刷写清单并确认".into());
     }
-    let _busy = state.try_acquire_busy("flash")?;
-    execute(app, state, source, options).await
+    let busy = state.acquire_for(owner, "flash")?;
+    let firmware = options.firmware_path.clone();
+    let mode = options.mode.clone();
+    let result = execute(app, busy, owner, source, options).await;
+    let (ok, message) = match &result {
+        Ok(report) => (report.ok(), report.flash.error.clone().unwrap_or_else(||
+            format!("Flash {} · boot {:?}", report.flash.status, report.boot.status))),
+        Err(error) => (false, error.clone()),
+    };
+    super::record_flash_result(app, owner, &firmware, &mode, ok, message);
+    result
 }
 
 async fn execute(
     app: &AppHandle,
-    state: &AppState,
+    busy: BusyGuard,
+    owner: &str,
     source: &str,
     options: StandardFlashOptions,
 ) -> Result<StandardFlashResult, String> {
-    state.cancel_flash_flag.store(false, Ordering::SeqCst);
     let ((packer, mut request, plan), options) = tokio::task::spawn_blocking(move || {
         let prepared = prepare(&options)?;
         if let Some(expected) = &options.confirm_plan {
@@ -222,16 +231,17 @@ async fn execute(
     if let Some(check) = &options.boot_check {
         boot_check::preflight_post_flash(check).await?;
     }
-    let _ = app.emit("standard-flash-plan", &plan);
-    emit_ai_sync(
-        app,
+    let _ = app.emit_to(owner, "standard-flash-plan", &plan);
+    emit_task_sync(
+        app, owner,
         source,
         "flash",
         "started",
         format!("Flashing {} (mode={})", options.firmware_path, options.mode),
     );
     let app_clone = app.clone();
-    let cancel_flag = state.cancel_flash_flag.clone();
+    let task_owner = owner.to_owned();
+    let cancel_flag = busy.cancel.clone();
     let post_action = request.post_action;
     #[cfg(target_os = "linux")]
     let adb_target = options
@@ -245,7 +255,7 @@ async fn execute(
             verify_usb_path(request.device, target.trim())?;
         }
         let pair = request.device.selected_pair();
-        execute_openix_flash_with_outcome(&app_clone, packer, request, &cancel_flag)
+        execute_openix_flash_with_outcome(&app_clone, &task_owner, packer, request, &cancel_flag)
             .map(|outcome| (outcome, pair))
     });
     let (flash, transition_error, write_target) = match result.await.map_err(|e| format!("刷写任务异常: {e}"))?
@@ -268,7 +278,7 @@ async fn execute(
         ),
     };
     let boot = if let Some(error) = &flash.error {
-        emit_ai_sync(app, source, "flash", "error", error);
+        emit_task_sync(app, owner, source, "flash", "error", error);
         PostFlashVerificationReport::skipped("刷写未完成")
     } else if let Some(error) = transition_error {
         PostFlashVerificationReport::failed(&format!(
@@ -277,9 +287,9 @@ async fn execute(
     } else if post_action != PostAction::Reboot {
         PostFlashVerificationReport::skipped("刷写后关机")
     } else if let Some(check) = options.boot_check {
-        let _ = app.emit("standard-flash-verifying", ());
-        emit_ai_sync(
-            app,
+        let _ = app.emit_to(owner, "standard-flash-verifying", ());
+        emit_task_sync(
+            app, owner,
             source,
             "flash",
             "running",
@@ -293,17 +303,17 @@ async fn execute(
     };
     let result = StandardFlashResult { flash, boot };
     if result.flash.error.is_none() {
-        emit_ai_sync(
-            app,
+        emit_task_sync(
+            app, owner,
             source,
             "flash",
             if result.ok() { "completed" } else { "error" },
             format!("Flash task finished: {}", options.firmware_path),
         );
     }
-    let _ = app.emit("standard-flash-result", &result);
+    let _ = app.emit_to(owner, "standard-flash-result", &result);
     if let Some(device) = write_target {
-        crate::triggers::on_device_event(app, "flash_completed", &device);
+        crate::triggers::on_device_event(app, "flash_completed", &device, crate::workspace_window::workspace_from_label(owner).as_deref());
     }
     Ok(result)
 }
@@ -317,11 +327,12 @@ pub(crate) async fn flash_firmware_plan(
 
 #[tauri::command]
 pub(crate) async fn flash_firmware_full(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     options: StandardFlashOptions,
 ) -> Result<StandardFlashResult, String> {
-    run(&app, &state, "gui", options).await
+    run(&app, &state, window.label(), "gui", options).await
 }
 
 #[cfg(test)]

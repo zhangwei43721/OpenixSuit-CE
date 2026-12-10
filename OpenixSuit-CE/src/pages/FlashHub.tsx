@@ -1,5 +1,9 @@
+import { findSerialPort } from "./serialPortBinding";
+import { workspaceSerialPorts, workspaceAdbSlots } from "../utils/workspaceBindings";
+import type { DeviceWorkspace } from "../types/workbench";
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Cable, History, Trash2 } from "lucide-react";
@@ -56,11 +60,13 @@ export interface SharedImageInspectResult {
 type FirmwareSubTab = "standard" | "generic" | "partition-read" | "converter" | "inspector";
 
 export function FlashHub({
+  workspace,
   felDevices,
   isFlashing,
   onFlashingChange,
   onLog,
 }: {
+  workspace: DeviceWorkspace | null;
   felDevices: FelDevice[];
   isFlashing: boolean;
   onFlashingChange: (v: boolean) => void;
@@ -76,32 +82,36 @@ export function FlashHub({
   const [showSerialSide, setShowSerialSide] = useState(false);
   const [ports, setPorts] = useState<SerialPortInfo[]>([]);
   const [monPort, setMonPort] = useState("");
-  const [monBaud, setMonBaud] = useState(115200);
+  const monSlot = workspace?.serial_ports.find(slot => findSerialPort(ports, slot.port_name, slot.binding)?.port_name === monPort);
+  const monBaud = monSlot?.baud_rate;
   const [monConnected, setMonConnected] = useState(false);
   const [monText, setMonText] = useState("");
 
-  const MON_SESSION_ID = "flash-side-monitor";
+  const workspaceId = workspace?.id || null;
+  const MON_SESSION_ID = workspaceId ? `flash-side-monitor:${workspaceId}` : "flash-side-monitor";
 
   const refreshHistory = useCallback(() => {
-    invoke<FlashHistoryItem[]>("flash_history_list")
+    invoke<FlashHistoryItem[]>("flash_history_list", { workspaceId })
       .then((res) => setHistoryList(Array.isArray(res) ? res : []))
       .catch(() => {});
   }, []);
 
   useEffect(() => {
-    refreshHistory();
+    const subscription = getCurrentWindow().listen("flash-history-changed", refreshHistory);
+    void subscription.then(refreshHistory);
+    return () => { void subscription.then((off) => off()); };
   }, [refreshHistory]);
 
   useEffect(() => {
     if (!showSerialSide) return;
     invoke<SerialPortInfo[]>("serial_list_ports")
       .then((res) => {
-        const list = Array.isArray(res) ? res : [];
+        const list = workspace ? workspaceSerialPorts(workspace, res) : [];
         setPorts(list);
         if (!monPort && list.length > 0) setMonPort(list[0].port_name);
       })
       .catch(() => {});
-  }, [showSerialSide, monPort]);
+  }, [showSerialSide, monPort, workspace]);
 
   useEffect(() => {
     const unlisten = listen<SerialDataPayload>("serial-data", (e) => {
@@ -123,12 +133,13 @@ export function FlashHub({
       setMonConnected(false);
       return;
     }
-    if (!monPort) return;
+    if (!monSlot || !monBaud) return;
     try {
       await invoke("serial_open", {
+        origin: { workspace_id: workspaceId, workspace_name: workspace?.name },
         sessionId: MON_SESSION_ID,
         portName: monPort,
-        baudRate: monBaud,
+        baudRate: monBaud, lineCoding: monSlot.line_coding,
       });
       setMonConnected(true);
     } catch (err) {
@@ -160,23 +171,6 @@ export function FlashHub({
     } catch (err) {
       onLog(String(err));
     }
-  };
-
-  const recordFlashHistory = async (status: "completed" | "error", mode: string, message: string) => {
-    if (!firmwarePath) return;
-    const fwName = firmwarePath.split(/[\\/]/).pop() || firmwarePath;
-    await invoke("flash_history_add", {
-      item: {
-        id: `fh-${Date.now()}`,
-        firmware_path: firmwarePath,
-        firmware_name: fwName,
-        mode,
-        status,
-        message,
-        timestamp: Math.floor(Date.now() / 1000),
-      },
-    }).catch(() => {});
-    refreshHistory();
   };
 
   const tabs: { key: FirmwareSubTab; label: string }[] = [
@@ -242,7 +236,7 @@ export function FlashHub({
               {historyList.length > 0 && (
                 <button
                   onClick={async () => {
-                    await invoke("flash_history_clear").catch(() => {});
+                    await invoke("flash_history_clear", { workspaceId }).catch(() => {});
                     refreshHistory();
                   }}
                   className="font-medium text-rose-500 transition hover:text-rose-600 dark:hover:text-rose-400"
@@ -280,7 +274,7 @@ export function FlashHub({
                     </button>
                     <button
                       onClick={async () => {
-                        await invoke("flash_history_delete", { id: item.id }).catch(() => {});
+                        await invoke("flash_history_delete", { workspaceId, id: item.id }).catch(() => {});
                         refreshHistory();
                       }}
                       className="rounded p-1 text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-500"
@@ -333,13 +327,13 @@ export function FlashHub({
         <div className={showSerialSide ? "col-span-7 h-full overflow-auto" : "h-full flex-1 overflow-auto"}>
           <div className={subTab === "standard" ? "h-full" : "hidden"}>
             <FirmwareFlash
+            adbTargets={workspace ? workspaceAdbSlots(workspace) : []}
               active={subTab === "standard"}
               firmwarePath={firmwarePath}
               felDevices={felDevices}
               inspectInfo={inspectInfo}
               isFlashing={isFlashing}
               onFlashingChange={onFlashingChange}
-              onFlashComplete={recordFlashHistory}
               onLog={onLog}
             />
           </div>
@@ -389,18 +383,7 @@ export function FlashHub({
                     </option>
                   ))}
                 </select>
-                <select
-                  disabled={monConnected}
-                  value={monBaud}
-                  onChange={(e) => setMonBaud(Number(e.target.value))}
-                  className="ui-select font-mono tabular-nums"
-                >
-                  {[115200, 921600, 1500000].map((b) => (
-                    <option key={b} value={b}>
-                      {b}
-                    </option>
-                  ))}
-                </select>
+                <span className="font-mono tabular-nums">{monBaud ? `${monBaud} baud` : "—"}</span>
                 <button
                   onClick={toggleSideMonitor}
                   className={monConnected ? "ui-btn-danger" : "ui-btn-success"}

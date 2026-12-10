@@ -8,6 +8,8 @@ mod hotplug;
 mod incident_analysis;
 mod ipc_server;
 mod log_capture;
+mod log_history;
+mod log_history_query;
 mod log_profiles;
 mod log_sessions;
 mod log_ui;
@@ -19,6 +21,7 @@ mod serial;
 mod state;
 mod system;
 mod triggers;
+mod workspace_window;
 
 pub use plugins::worker_process as plugin_worker_process;
 
@@ -48,7 +51,27 @@ pub fn run() {
             triggers::start_trigger_watcher(app.handle().clone());
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label().starts_with("workspace-") {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let app = window.app_handle();
+                    if !app.webview_windows().values().any(|other| other.label() != window.label() && other.is_visible().unwrap_or(false)) {
+                        if let Some(main) = app.get_webview_window("main") { let _ = main.show(); let _ = main.set_focus(); }
+                    }
+                } else if window.label() == "main" {
+                    if window.app_handle().webview_windows().values().any(|other| other.label() != "main" && other.is_visible().unwrap_or(false)) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        window.app_handle().exit(0);
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            workspace_window::open_workspace_window,
             // efex
             efex::scan_devices,
             efex::set_usb_backend,
@@ -128,11 +151,14 @@ pub fn run() {
             serial::bridge::serial_bridge_start,
             serial::bridge::serial_bridge_status,
             serial::bridge::serial_bridge_stop,
+            log_history::log_history,
             log_capture::log_capture_get,
             log_capture::log_capture_save,
+            log_ui::log_ui_ready,
             log_ui::log_ui_reply,
             log_profiles::log_profiles_list,
             log_profiles::log_profile_save,
+            log_profiles::log_profile_delete,
             log_sessions::log_sessions_list,
             log_sessions::log_session_start,
             log_sessions::log_session_stop,
@@ -156,8 +182,10 @@ pub fn run() {
             // monitor & workspaces & flash history
             monitor::adb_get_metrics,
             monitor::adb_storage_mount,
-            monitor::workspace_list,
-            monitor::workspace_save,
+            monitor::workspaces::workspace_list,
+            monitor::workspaces::workspace_upsert,
+            monitor::workspaces::workspace_copy_template,
+            monitor::workspaces::workspace_remove,
             monitor::flash_history_list,
             monitor::flash_history_add,
             monitor::flash_history_delete,

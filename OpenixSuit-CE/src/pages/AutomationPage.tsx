@@ -1,3 +1,5 @@
+import { workspaceSerialPorts, workspaceAdbSlots } from "../utils/workspaceBindings";
+import type { DeviceWorkspace } from "../types/workbench";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -37,6 +39,7 @@ import { LogMarkedText } from "../utils/ansi";
 import { InstalledPlugin, PluginProviderSession } from "../types/plugin";
 
 interface AutomationPageProps {
+  workspace: DeviceWorkspace | null;
   onLog: (msg: string) => void;
 }
 
@@ -113,8 +116,9 @@ function createEmptyPowerProfile(idx: number): PowerProfile {
   };
 }
 
-export function AutomationPage({ onLog }: AutomationPageProps) {
+export function AutomationPage({ onLog, workspace }: AutomationPageProps) {
   const { i18n, t } = useTranslation();
+  const workspaceId = workspace?.id || null;
   const isEn = i18n.language.startsWith("en");
 
   const [activeTab, setActiveTab] = useState<"rules" | "power">("rules");
@@ -158,25 +162,31 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
   } | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [rulesRes, profilesRes, incidentsRes, sessRes, portsRes, pluginsRes, providerRes] = await Promise.all([
+    const [rulesRes, profilesRes, incidentsRes, sessRes, portsRes, pluginsRes, providerRes, logs] = await Promise.all([
       invoke<TriggerRule[]>("trigger_list_rules").catch(() => []),
       invoke<PowerProfile[]>("power_list_profiles").catch(() => []),
-      invoke<IncidentReport[]>("trigger_list_incidents").catch(() => []),
+      invoke<IncidentReport[]>("trigger_list_incidents", { workspaceId }).catch(() => []),
       invoke<SerialSessionInfo[]>("serial_list_sessions").catch(() => []),
       invoke<SerialPortInfo[]>("serial_list_ports").catch(() => []),
-      invoke<InstalledPlugin[]>("plugin_request", { action: "list", args: {} }).catch(() => []),
-      invoke<PluginProviderSession[]>("plugin_request", { action: "providers", args: {} }).catch(() => []),
+      invoke<InstalledPlugin[]>("plugin_request", { action: "list", args: { workspace_id: workspaceId } }).catch(() => []),
+      invoke<PluginProviderSession[]>("plugin_request", { action: "providers", args: { workspace_id: workspaceId } }).catch(() => []),
+      invoke<{type: string; id: string; serial?: string; label?: string; origin: {workspace_id?: string}}[]>("log_sessions_list").catch(() => []),
     ]);
 
-    const safeRules = Array.isArray(rulesRes) ? rulesRes : [];
-    const safeProfiles = Array.isArray(profilesRes) ? profilesRes : [];
+    const safeRules = rulesRes.filter(item => (item.workspace_id ?? null) === workspaceId);
+    const safeProfiles = profilesRes.filter(item => (item.workspace_id ?? null) === workspaceId);
+    const ownSessions = sessRes.filter(item => (item.origin?.workspace_id ?? null) === workspaceId);
+    ownSessions.push(...logs.filter(item => item.type === "adb" && (item.origin.workspace_id ?? null) === workspaceId).map(item => ({
+      id: item.id, port_name: item.label || item.serial || item.id, origin: item.origin,
+      connected: true, baud_rate: 0, log_path: "",
+    })));
     removedRuleIds.current.clear();
     removedProfileIds.current.clear();
     setRules(safeRules);
     setProfiles(safeProfiles);
     setIncidents(Array.isArray(incidentsRes) ? incidentsRes : []);
-    setSessions(Array.isArray(sessRes) ? sessRes : []);
-    setSerialPorts(Array.isArray(portsRes) ? portsRes : []);
+    setSessions(ownSessions);
+    setSerialPorts(workspace ? workspaceSerialPorts(workspace, portsRes) : portsRes);
     setPlugins(Array.isArray(pluginsRes) ? pluginsRes.filter((plugin) => plugin.enabled) : []);
     setProviderSessions(Array.isArray(providerRes) ? providerRes.slice(-100) : []);
 
@@ -187,20 +197,20 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
       prev && safeProfiles.some((p) => p.id === prev) ? prev : safeProfiles[0]?.id || ""
     );
     setTestTargetSessionId((prev) =>
-      prev && sessRes.some((session) => session.id === prev && session.connected)
+      prev && ownSessions.some((session) => session.id === prev && session.connected)
         ? prev
-        : sessRes.find((session) => session.connected)?.id || ""
+        : ownSessions.find((session) => session.connected)?.id || ""
     );
-  }, []);
+  }, [workspace]);
 
   useEffect(() => {
     const ruleListener = listen<TriggerRule>("automation-rule-draft-saved", ({ payload }) => {
-      if (removedRuleIds.current.has(payload.id)) return;
+      if ((payload.workspace_id ?? null) !== workspaceId || removedRuleIds.current.has(payload.id)) return;
       setRules((previous) => upsertById(previous, payload));
       setSelectedRuleId((selected) => selected || payload.id);
     });
     const powerListener = listen<PowerProfile>("automation-power-draft-saved", ({ payload }) => {
-      if (removedProfileIds.current.has(payload.id)) return;
+      if ((payload.workspace_id ?? null) !== workspaceId || removedProfileIds.current.has(payload.id)) return;
       setProfiles((previous) => upsertById(previous, payload));
       setSelectedProfileId((selected) => selected || payload.id);
     });
@@ -218,8 +228,8 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
   useEffect(() => {
     const listener = listen("plugins-changed", () => {
       Promise.all([
-        invoke<InstalledPlugin[]>("plugin_request", { action: "list", args: {} }),
-        invoke<PluginProviderSession[]>("plugin_request", { action: "providers", args: {} }),
+        invoke<InstalledPlugin[]>("plugin_request", { action: "list", args: { workspace_id: workspaceId } }),
+        invoke<PluginProviderSession[]>("plugin_request", { action: "providers", args: { workspace_id: workspaceId } }),
       ]).then(([items, providers]) => {
         setPlugins(Array.isArray(items) ? items.filter((plugin) => plugin.enabled) : []);
         setProviderSessions(Array.isArray(providers) ? providers.slice(-100) : []);
@@ -230,6 +240,7 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
 
   useEffect(() => {
     const listener = listen<PluginProviderSession>("plugin-provider-changed", ({ payload }) => {
+      if ((payload.workspace_id ?? null) !== workspaceId) return;
       setProviderSessions((previous) => [payload, ...previous.filter((item) => item.id !== payload.id)].slice(0, 100));
     });
     return () => { listener.then((unlisten) => unlisten()); };
@@ -240,7 +251,7 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
     let unlisten: (() => void) | undefined;
     listen<IncidentReport>("trigger-fired", (event) => {
       const inc = event.payload;
-      if (!inc) return;
+      if (!inc || (inc.workspace_id ?? null) !== workspaceId) return;
       setIncidents((prev) => [inc, ...prev].slice(0, 200));
       setRules((prev) =>
         prev.map((r) =>
@@ -393,7 +404,7 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
 
   const handleClearIncidents = async () => {
     try {
-      await invoke("trigger_clear_incidents");
+      await invoke("trigger_clear_incidents", { workspaceId });
       setIncidents([]);
       onLog(isEn ? "Cleared trigger incidents" : "已清空异常事件记录");
     } catch (err) {
@@ -625,7 +636,7 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
                 <button
                   type="button"
                   onClick={() => {
-                    const nextRule = createEmptyRule(rules.length);
+                    const nextRule = { ...createEmptyRule(rules.length), workspace_id: workspaceId };
                     setRules((prev) => [...prev, nextRule]);
                     setSelectedRuleId(nextRule.id);
                     setTestPreview(null);
@@ -1016,6 +1027,12 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
                               </div>
                             )}
 
+                            {act.kind === "adb_reboot" && workspace && (
+                              <select className="ui-select w-full" value={act.serial_data} onChange={e => updateAction(idx, { serial_data: e.target.value })}>
+                                <option value="">{t("flash.adbTarget")}</option>
+                                {workspaceAdbSlots(workspace).filter(slot => slot.target).map(slot => <option key={slot.target} value={slot.target}>{slot.label || slot.target}</option>)}
+                              </select>
+                            )}
                             {act.kind === "serial_send" && (
                               <input
                                 type="text"
@@ -1079,12 +1096,10 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
                                 </label>
                                 <label className="block space-y-1 text-[11px] text-slate-500">
                                   <span>{isEn ? "Pinned ADB serial (optional)" : "指定 ADB 序列号（可选）"}</span>
-                                  <input
-                                    className="ui-input w-full font-mono"
-                                    value={act.adb_serial ?? ""}
-                                    onChange={(e) => updateAction(idx, { adb_serial: e.target.value })}
-                                    placeholder={isEn ? "Use the incident device when empty" : "留空时使用事件中的设备"}
-                                  />
+                                  <select className="ui-select w-full" value={act.adb_serial ?? ""} onChange={e => updateAction(idx, { adb_serial: e.target.value })}>
+                                    <option value="">{isEn ? "Event device" : "事件设备"}</option>
+                                    {workspace && workspaceAdbSlots(workspace).filter(slot => slot.target).map(slot => <option key={slot.target} value={slot.target}>{slot.label || slot.target}</option>)}
+                                  </select>
                                 </label>
                               </div>
                             )}
@@ -1104,7 +1119,7 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
                           setShowExecutionConfirmation(false);
                         }}
                         className="ui-select max-w-48"
-                        aria-label={isEn ? "Preview serial target" : "预览串口目标"}
+                        aria-label={isEn ? "Preview log source" : "预览日志来源"}
                       >
                         <option value="">{isEn ? "Use the rule’s target" : "使用规则目标"}</option>
                         {sessions.filter((session) => session.connected).map((session) => (
@@ -1253,7 +1268,7 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
                     </div>
                     <div className="mt-1 text-[11px] text-slate-500">
                       {isEn ? "Scope:" : "作用范围:"}{" "}
-                      {selectedRule.target_session_id || (isEn ? "All serial sessions" : "全部串口会话")}
+                      {selectedRule.target_session_id || (isEn ? "All active log sources" : "全部活动日志来源")}
                     </div>
                   </div>
 
@@ -1387,7 +1402,7 @@ export function AutomationPage({ onLog }: AutomationPageProps) {
               <button
                 type="button"
                 onClick={() => {
-                  const p = createEmptyPowerProfile(profiles.length);
+                  const p = { ...createEmptyPowerProfile(profiles.length), workspace_id: workspaceId };
                   setProfiles((prev) => [...prev, p]);
                   setSelectedProfileId(p.id);
                 }}

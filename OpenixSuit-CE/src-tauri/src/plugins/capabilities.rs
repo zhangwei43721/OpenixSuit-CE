@@ -13,15 +13,17 @@ use tauri::Manager;
 pub(super) async fn call(job: &Job, method: &str, args: Value) -> Result<Value, String> {
     let app = &job.app;
     let state = app.state::<AppState>();
+    let workspace_id = job.context["workspace_id"].as_str();
     match method {
         "logs.sessions" => {
             job.allow("logs.read")?;
             let mut sessions = log_sessions::log_sessions_list(state)?;
+            sessions.retain(|s| s.origin.workspace_id.as_deref() == workspace_id);
             sessions.sort_by(|a, b| a.id.cmp(&b.id));
             let mut result = serde_json::to_value(sessions).map_err(|e| e.to_string())?;
             if let Some(items) = result.as_array_mut() {
                 items.extend(super::providers::list(app, None).into_iter()
-                    .filter(|session| session.kind == "log" && session.status != "stopped")
+                    .filter(|session| session.workspace_id.as_deref() == workspace_id && session.kind == "log" && session.status != "stopped")
                     .map(|session| json!({"id":session.id,"label":session.provider,"type":"plugin"})));
             }
             Ok(result)
@@ -34,6 +36,17 @@ pub(super) async fn call(job: &Job, method: &str, args: Value) -> Result<Value, 
                 .and_then(Value::as_u64)
                 .unwrap_or(100)
                 .clamp(1, 200) as usize;
+            let scope = if let Ok(scope) = super::providers::workspace(app, id) {
+                scope
+            } else {
+                log_sessions::log_sessions_list(state.clone())?
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .ok_or("Unknown log session")?
+                    .origin
+                    .workspace_id
+            };
+            super::require_workspace(scope.as_deref(), workspace_id)?;
             let tail = super::providers::recent(app, id, lines)
                 .or_else(|| adb_log::recent_lines(&state, id, lines))
                 .map(Ok)
@@ -46,14 +59,26 @@ pub(super) async fn call(job: &Job, method: &str, args: Value) -> Result<Value, 
         "devices.list" => {
             job.allow("devices.read")?;
             let backend = state.usb_backend.lock().map_err(|e| e.to_string())?.clone();
+            let workspace_id = workspace_id.map(str::to_owned);
             blocking(move || {
-                let (adb_devices, adb_error) = match adb::adb_list_devices() {
+                let workspace = crate::monitor::workspaces::configured_workspace(workspace_id.as_deref())?;
+                let (mut adb_devices, adb_error) = match adb::adb_list_devices() {
                     Ok(devices) => (devices, None),
                     Err(error) => (vec![], Some(error)),
                 };
+                let mut fel = efex::scan_devices_with_backend(&backend);
+                if let Some(w) = workspace {
+                    let bound_adb: Vec<_> = adb_devices
+                        .iter()
+                        .filter(|d| crate::ipc_server::workspace::has_adb(&w, &adb_devices, d))
+                        .map(|d| d.target().to_owned())
+                        .collect();
+                    adb_devices.retain(|d| bound_adb.iter().any(|key| key == d.target()));
+                    fel = crate::ipc_server::workspace::bound_fel(&w, &fel);
+                }
                 Ok(json!({
                     "adb": adb_devices, "adb_error": adb_error,
-                    "fel": efex::scan_devices_with_backend(&backend)
+                    "fel": fel
                 }))
             })
             .await
@@ -68,6 +93,16 @@ pub(super) async fn call(job: &Job, method: &str, args: Value) -> Result<Value, 
             let target = device(job)?;
             let (bus, port) = fel_target(&target)?;
             let mut options = deserialize::<StandardFlashOptions>(args)?;
+            if let Some(check) = &options.boot_check {
+                // 刷写开始时 ADB 可能已离线，启动核验使用工作区里保存的目标。
+                if let Some(workspace) = crate::monitor::workspaces::configured_workspace(workspace_id)? {
+                    if !check.adb_target.as_deref().is_some_and(|target|
+                        crate::ipc_server::workspace::has_adb_binding(&workspace, target))
+                    {
+                        return Err("Boot verification ADB target does not belong to this workspace".into());
+                    }
+                }
+            }
             options.firmware_path = local_path(job, &options.firmware_path, true)?;
             options.bus = Some(bus);
             options.port = Some(port);
@@ -81,7 +116,11 @@ pub(super) async fn call(job: &Job, method: &str, args: Value) -> Result<Value, 
             )
             .await?;
             let _native = job.begin_native()?;
-            let report = standard_flash::run(app, &state, "plugin", options).await?;
+            let owner = job.context["workspace_id"]
+                .as_str()
+                .map(crate::workspace_window::label)
+                .unwrap_or_else(|| "main".into());
+            let report = standard_flash::run(app, &state, &owner, "plugin", options).await?;
             let ok = report.ok();
             let result = serialize(report)?;
             if !ok {
@@ -100,22 +139,19 @@ pub(super) async fn call(job: &Job, method: &str, args: Value) -> Result<Value, 
             if !matches!(action.as_str(), "on" | "off" | "cycle") {
                 return Err("Unknown power action".into());
             }
-            let profile_data = power::power_list_profiles()?
-                .into_iter()
-                .find(|item| item.id == profile)
-                .ok_or("Unknown power profile")?;
-            if profile_data.draft {
-                return Err("Confirm the power profile before running it".into());
-            }
+            let profile = blocking({
+                let workspace = workspace_id.map(str::to_owned);
+                move || power::execution_profile(&profile, workspace.as_deref())
+            }).await?;
             job.authorize(
                 "power.execute",
                 "Operate a power profile",
-                json!({"profile_id":profile,"profile":profile_data.name,"action":action}),
+                json!({"profile_id":profile.id,"profile":profile.name,"action":action}),
             )
             .await?;
             let _native = job.begin_native()?;
             let _busy = state.try_acquire_busy("plugin:power")?;
-            power::power_execute_async(&profile, &action)
+            power::execute_profile(&profile, &action)
                 .await
                 .map(|message| json!({"message":message}))
         }
@@ -447,9 +483,10 @@ fn local_path(job: &Job, path: &str, must_exist: bool) -> Result<String, String>
 }
 
 fn device(job: &Job) -> Result<String, String> {
-    job.snapshot()
-        .device
-        .ok_or_else(|| "Select a target device for this action".into())
+    let run = job.snapshot();
+    let target = run.device.ok_or("Select a target device for this action")?;
+    super::validate_target(&job.app, run.workspace_id.as_deref(), Some(&target))?;
+    Ok(target)
 }
 
 async fn adb_target(job: &Job) -> Result<String, String> {

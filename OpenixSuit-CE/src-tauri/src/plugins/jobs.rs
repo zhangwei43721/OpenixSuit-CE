@@ -1,6 +1,6 @@
 use super::packages::{self, Action, Entry, Installed, ProcessProtocol};
 use super::worker::{self, Frame, Process};
-use crate::state::{app_data_dir, emit_ai_sync, epoch_ms, save_json_pretty};
+use crate::state::{app_data_dir, emit_workspace_sync, epoch_ms, save_json_pretty};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -26,6 +26,7 @@ pub(super) struct Confirmation {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Run {
+    pub(super) workspace_id: Option<String>,
     pub(super) id: String,
     pub(super) plugin_id: String,
     pub(super) action: String,
@@ -43,6 +44,7 @@ pub(super) struct Run {
 
 #[derive(Clone, Deserialize)]
 pub(super) struct RunRequest {
+    pub(super) workspace_id: Option<String>,
     pub(super) id: String,
     pub(super) action: String,
     #[serde(default)]
@@ -95,6 +97,22 @@ fn history_path() -> Result<std::path::PathBuf, String> {
     Ok(app_data_dir()?.join("plugin-run-history.json"))
 }
 
+fn trim_history(history: &mut BTreeMap<String, Run>) {
+    let mut counts = BTreeMap::new();
+    let expired: Vec<_> = history
+        .iter()
+        .rev()
+        .filter_map(|(id, run)| {
+            let count = counts.entry(run.workspace_id.as_deref()).or_insert(0);
+            *count += 1;
+            (*count > HISTORY_LIMIT).then(|| id.clone())
+        })
+        .collect();
+    for id in expired {
+        history.remove(&id);
+    }
+}
+
 fn save_history(records: &Records) -> Result<(), String> {
     let path = history_path()?;
     let mut history = records.finished.clone();
@@ -109,9 +127,7 @@ fn save_history(records: &Records) -> Result<(), String> {
         run.confirmation = None;
         history.insert(run.id.clone(), run);
     }
-    while history.len() > HISTORY_LIMIT {
-        history.pop_first();
-    }
+    trim_history(&mut history);
     save_json_pretty(&path, &history)
 }
 
@@ -359,7 +375,12 @@ pub(super) fn start(
     mut context: Value,
     provider_session: Option<String>,
 ) -> Result<Arc<Job>, String> {
-    let installed = packages::get(&request.id)?;
+    let installed = packages::get(&request.id)?.scoped(request.workspace_id.as_deref());
+    super::validate_target(
+        app,
+        request.workspace_id.as_deref(),
+        request.device.as_deref(),
+    )?;
     if !installed.enabled {
         return Err(format!("Plugin is disabled: {}", request.id));
     }
@@ -374,11 +395,13 @@ pub(super) fn start(
     let settings =
         packages::validate_values(&installed.manifest.settings, installed.settings.clone())?;
     let device = request.device.filter(|device| !device.trim().is_empty());
+    context["workspace_id"] = json!(request.workspace_id);
     context["device"] = json!(device);
     context["origin"] = json!(origin);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let id = format!("plugin-{}-{sequence:08}", epoch_ms());
     let run = Run {
+        workspace_id: request.workspace_id,
         id: id.clone(),
         plugin_id: request.id,
         action: action.id.clone(),
@@ -428,8 +451,9 @@ pub(super) fn start(
     }
     if job.provider_session.is_none() {
         job.emit(job.snapshot());
-        emit_ai_sync(
+        emit_workspace_sync(
             app,
+            job.context["workspace_id"].as_str(),
             origin,
             "plugin-run",
             "started",
@@ -657,9 +681,7 @@ fn finish(job: &Job, outcome: Outcome) {
         records.active.remove(&run.id);
         if job.provider_session.is_none() {
             records.finished.insert(run.id.clone(), run.clone());
-            while records.finished.len() > HISTORY_LIMIT {
-                records.finished.pop_first();
-            }
+            trim_history(&mut records.finished);
             if let Err(error) = save_history(&records) {
                 let _ = job.app.emit("plugin-history-error", error);
             }
@@ -668,8 +690,9 @@ fn finish(job: &Job, outcome: Outcome) {
     job.done.notify_waiters();
     if job.provider_session.is_none() {
         job.emit(run.clone());
-        emit_ai_sync(
+        emit_workspace_sync(
             &job.app,
+            run.workspace_id.as_deref(),
             &run.origin,
             "plugin-run",
             if run.status == "succeeded" {

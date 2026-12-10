@@ -1,5 +1,5 @@
 use crate::hotplug::watcher::scan_sunxi_devices;
-use crate::state::{emit_ai_sync, AppState, UsbBackend};
+use crate::state::{emit_task_sync, AppState, UsbBackend};
 use libefex::{Context as EfexContext, DeviceMode, FesDataType};
 use openixcli::firmware::OpenixPacker;
 use openixcli::flash::{
@@ -55,6 +55,7 @@ fn open_efex_session(bus: Option<u8>, port: Option<u8>) -> Result<EfexContext, S
         ctx.scan_usb_device_at(b, p).map_err(|e| e.to_string())?;
     } else {
         let devs = EfexContext::scan_usb_devices().map_err(|e| e.to_string())?;
+        if devs.len() > 1 { return Err("请选择唯一的 FEL/FES 设备".into()); }
         let first = devs
             .first()
             .ok_or_else(|| "未检测到任何 ALLWINNER FEL/FES USB 设备 (0x1f3a:0xefe8)".to_string())?;
@@ -85,7 +86,27 @@ fn require_fel_mode(ctx: &EfexContext) -> Result<(), String> {
     ))
 }
 
-fn build_flash_logger(app: &AppHandle) -> Logger {
+fn record_flash_result(
+    app: &AppHandle, owner: &str, path: &str, mode: &str, succeeded: bool, message: String,
+) {
+    let workspace_id = crate::workspace_window::workspace_from_label(owner);
+    let now = crate::state::epoch_ms();
+    let record = crate::monitor::FlashHistoryItem {
+        id: format!("fh-{now}"), firmware_path: path.into(),
+        firmware_name: std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        mode: mode.into(), status: if succeeded { "completed" } else { "error" }.into(),
+        message, timestamp: now / 1000,
+    };
+    match crate::monitor::flash_history_add(workspace_id, record) {
+        Ok(()) => { let _ = app.emit_to(owner, "flash-history-changed", ()); }
+        Err(error) => { let _ = app.emit_to(owner, "flash-log", FlashLogPayload {
+            stage: "HISTORY".into(), level: "warn".into(), message: error,
+        }); }
+    }
+}
+
+fn build_flash_logger(app: &AppHandle, owner: &str) -> Logger {
+    let owner = owner.to_owned();
     let app_clone = app.clone();
     let current_stage = Arc::new(Mutex::new("INIT".to_string()));
     let current_partition = Arc::new(Mutex::new(String::new()));
@@ -104,7 +125,7 @@ fn build_flash_logger(app: &AppHandle) -> Logger {
                 FlashLogLevel::Error => "error",
                 FlashLogLevel::Debug => "debug",
             };
-            let _ = app_clone.emit(
+            let _ = app_clone.emit_to(owner.as_str(),
                 "flash-log",
                 FlashLogPayload {
                     stage,
@@ -118,7 +139,7 @@ fn build_flash_logger(app: &AppHandle) -> Logger {
             if let Ok(mut stage) = current_stage.lock() {
                 *stage = name.clone();
             }
-            let _ = app_clone.emit(
+            let _ = app_clone.emit_to(owner.as_str(),
                 "flash-log",
                 FlashLogPayload {
                     stage: name.clone(),
@@ -132,7 +153,7 @@ fn build_flash_logger(app: &AppHandle) -> Logger {
                 *part = partition_name.clone();
             }
             let percent = last_percent.lock().map(|p| *p).unwrap_or(0.0);
-            let _ = app_clone.emit(
+            let _ = app_clone.emit_to(owner.as_str(),
                 "flash-progress",
                 FlashProgressPayload {
                     partition: partition_name,
@@ -165,7 +186,7 @@ fn build_flash_logger(app: &AppHandle) -> Logger {
                     }
                 })
                 .unwrap_or_else(|_| "flashing".to_string());
-            let _ = app_clone.emit(
+            let _ = app_clone.emit_to(owner.as_str(),
                 "flash-progress",
                 FlashProgressPayload {
                     partition,
@@ -179,7 +200,7 @@ fn build_flash_logger(app: &AppHandle) -> Logger {
             if let Ok(mut p) = last_percent.lock() {
                 *p = 100.0;
             }
-            let _ = app_clone.emit(
+            let _ = app_clone.emit_to(owner.as_str(),
                 "flash-progress",
                 FlashProgressPayload {
                     partition: "完成".to_string(),
@@ -188,7 +209,7 @@ fn build_flash_logger(app: &AppHandle) -> Logger {
                     percent: 100.0,
                 },
             );
-            let _ = app_clone.emit(
+            let _ = app_clone.emit_to(owner.as_str(),
                 "flash-log",
                 FlashLogPayload {
                     stage: "FINISH".to_string(),
@@ -207,23 +228,24 @@ fn build_flash_logger(app: &AppHandle) -> Logger {
 
 fn execute_openix_flash_sync(
     app: &AppHandle,
+    owner: &str,
     packer: OpenixPacker,
     request: FlashRequest,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    cancel_flag.store(false, Ordering::SeqCst);
-    execute_openix_flash_with_outcome(app, packer, request, cancel_flag)?
+    execute_openix_flash_with_outcome(app, owner, packer, request, cancel_flag)?
         .post_action.map_err(|error| error.to_string())
 }
 
 fn execute_openix_flash_with_outcome(
     app: &AppHandle,
+    owner: &str,
     packer: OpenixPacker,
     request: FlashRequest,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<FlashCompletion, String> {
     set_tui_mode(true);
-    let logger = build_flash_logger(app);
+    let logger = build_flash_logger(app, owner);
     let mut flasher =
         Flasher::new(packer, request, logger).with_cancel_flag(Arc::clone(cancel_flag));
     let res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -335,6 +357,16 @@ pub fn efel_read_sync(address: u32, length: usize) -> Result<Vec<u8>, String> {
     efel_read_target(address, length, None)
 }
 
+fn open_target(device_id: Option<&str>) -> Result<EfexContext, String> {
+    if let Some(device_id) = device_id {
+        let devices = EfexContext::scan_usb_devices().map_err(|error| error.to_string())?;
+        let (bus, port) = exit::select_target(&devices, device_id)?;
+        open_efex_session(Some(bus), Some(port))
+    } else {
+        open_efex_session(None, None)
+    }
+}
+
 pub(crate) fn efel_read_target(
     address: u32,
     length: usize,
@@ -343,13 +375,7 @@ pub(crate) fn efel_read_target(
     if length == 0 || length > 1024 * 1024 {
         return Err("读取长度必须在 1B ~ 1MB 之间".into());
     }
-    let ctx = if let Some(device_id) = device_id {
-        let devices = EfexContext::scan_usb_devices().map_err(|error| error.to_string())?;
-        let (bus, port) = exit::select_target(&devices, device_id)?;
-        open_efex_session(Some(bus), Some(port))?
-    } else {
-        open_efex_session(None, None)?
-    };
+    let ctx = open_target(device_id)?;
     require_fel_mode(&ctx)?;
     let mut buf = vec![0u8; length];
     ctx.fel_read(address, &mut buf).map_err(|e| e.to_string())?;
@@ -370,67 +396,76 @@ pub(crate) fn open_partition_output_folder(app: AppHandle, directory: PathBuf) -
 }
 
 pub fn efel_write_sync(address: u32, data: Vec<u8>) -> Result<(), String> {
+    efel_write_target(address, data, None)
+}
+
+pub(crate) fn efel_write_target(address: u32, data: Vec<u8>, device_id: Option<&str>) -> Result<(), String> {
     if data.is_empty() {
         return Ok(());
     }
-    let ctx = open_efex_session(None, None)?;
+    let ctx = open_target(device_id)?;
     require_fel_mode(&ctx)?;
     ctx.fel_write(address, &data).map_err(|e| e.to_string())
 }
 
-pub fn efel_exec_sync(address: u32) -> Result<(), String> {
-    let ctx = open_efex_session(None, None)?;
+pub(crate) fn efel_exec_target(address: u32, device_id: Option<&str>) -> Result<(), String> {
+    let ctx = open_target(device_id)?;
     require_fel_mode(&ctx)?;
     ctx.fel_exec(address).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn fel_read_mem(
-    state: State<'_, AppState>,
+    state: State<'_, AppState>, device_id: String,
     address: u32,
     length: usize,
 ) -> Result<Vec<u8>, String> {
     let _busy = state.try_acquire_busy("fel_read_mem")?;
-    efel_read_sync(address, length)
+    efel_read_target(address, length, Some(&device_id))
 }
 
 #[tauri::command]
 pub fn fel_write_mem(
+    device_id: Option<String>,
     state: State<'_, AppState>,
     address: u32,
     data: Vec<u8>,
 ) -> Result<(), String> {
     let _busy = state.try_acquire_busy("fel_write_mem")?;
-    efel_write_sync(address, data)
+    efel_write_target(address, data, device_id.as_deref())
 }
 
 #[tauri::command]
 pub fn fel_write_file(
-    state: State<'_, AppState>,
+    state: State<'_, AppState>, device_id: String,
     address: u32,
     file_path: String,
 ) -> Result<usize, String> {
     let _busy = state.try_acquire_busy("fel_write_file")?;
     let data = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {}", e))?;
     let len = data.len();
-    efel_write_sync(address, data)?;
+    let ctx = open_target(Some(&device_id))?;
+    require_fel_mode(&ctx)?;
+    ctx.fel_write(address, &data).map_err(|e| e.to_string())?;
     Ok(len)
 }
 
 #[tauri::command]
-pub fn fel_exec(state: State<'_, AppState>, address: u32) -> Result<(), String> {
+pub fn fel_exec(state: State<'_, AppState>, device_id: String, address: u32) -> Result<(), String> {
     let _busy = state.try_acquire_busy("fel_exec")?;
-    efel_exec_sync(address)
+    let ctx = open_target(Some(&device_id))?;
+    require_fel_mode(&ctx)?;
+    ctx.fel_exec(address).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn fel_init_dram(state: State<'_, AppState>, file_path: String) -> Result<Vec<String>, String> {
+pub fn fel_init_dram(state: State<'_, AppState>, device_id: String, file_path: String) -> Result<Vec<String>, String> {
     let _busy = state.try_acquire_busy("fel_init_dram")?;
     let data = std::fs::read(&file_path).map_err(|e| format!("读取初始化镜像失败: {}", e))?;
     if data.len() < 96 {
         return Err("镜像文件过小，无法解析 DRAM 参数".into());
     }
-    let ctx = open_efex_session(None, None)?;
+    let ctx = open_target(Some(&device_id))?;
     require_fel_mode(&ctx)?;
     let load_addr: u32 = 0x00020000;
     ctx.fel_write(load_addr, &data).map_err(|e| e.to_string())?;
@@ -474,26 +509,30 @@ pub(crate) async fn fes_exit(
 }
 
 #[tauri::command]
-pub fn cancel_flash(state: State<'_, AppState>) {
-    state.cancel_flash_flag.store(true, Ordering::SeqCst);
+pub fn cancel_flash(window: tauri::WebviewWindow, state: State<'_, AppState>) -> bool {
+    state.cancel_for(window.label(), &["flash", "raw", "fes_download_partition"])
 }
 
 #[tauri::command]
 pub async fn fes_download_partition(
+    window: tauri::WebviewWindow,
+    device_id: String,
     app: AppHandle,
     state: State<'_, AppState>,
     partition: String,
     file_path: String,
     verify: Option<bool>,
 ) -> Result<(), String> {
-    let _busy = state.try_acquire_busy("fes_download_partition")?;
-    state.cancel_flash_flag.store(false, Ordering::SeqCst);
-    let cancel_flag = state.cancel_flash_flag.clone();
+    let owner = window.label().to_owned();
+    let busy = state.acquire_for(&owner, "fes_download_partition")?;
 
     tokio::task::spawn_blocking(move || {
+        let cancel_flag = &busy.cancel;
         let mut file = File::open(&file_path).map_err(|e| format!("打开文件失败: {}", e))?;
         let total = file.metadata().map_err(|e| e.to_string())?.len();
-        let ctx = open_efex_session(None, None)?;
+        let devices = EfexContext::scan_usb_devices().map_err(|e| e.to_string())?;
+        let (bus, port) = exit::select_target(&devices, &device_id)?;
+        let ctx = open_efex_session(Some(bus), Some(port))?;
 
         let mut buf = vec![0u8; 65536];
         let mut written: u64 = 0;
@@ -520,7 +559,7 @@ pub async fn fes_download_partition(
             } else {
                 100.0
             };
-            let _ = app.emit(
+            let _ = app.emit_to(owner.as_str(),
                 "flash-progress",
                 FlashProgressPayload {
                     partition: partition.clone(),
@@ -545,6 +584,8 @@ pub async fn fes_download_partition(
 
 #[tauri::command]
 pub async fn flash_custom_mbr_layout(
+    window: tauri::WebviewWindow,
+    device_id: String,
     app: AppHandle,
     state: State<'_, AppState>,
     firmware_path: String,
@@ -553,7 +594,8 @@ pub async fn flash_custom_mbr_layout(
     verify: bool,
     post_action: String,
 ) -> Result<(), String> {
-    let _busy = state.try_acquire_busy("flash")?;
+    let owner = window.label();
+    let busy = state.acquire_for(owner, "flash")?;
     let mbr_bytes = crate::packer::build_mbr_binary(&partitions, include_copies)?;
     let action: PostAction = post_action.parse()?;
     let mut dl_map = BTreeMap::new();
@@ -565,8 +607,10 @@ pub async fn flash_custom_mbr_layout(
             selected.push(part.name.clone());
         }
     }
+    let devices = EfexContext::scan_usb_devices().map_err(|e| e.to_string())?;
+    let (bus, port) = exit::select_target(&devices, &device_id)?;
     let request = FlashRequest::new(
-        DeviceSelector::default(),
+        DeviceSelector { bus: Some(bus), port: Some(port) },
         verify,
         FlashMode::PartitionErase,
         if selected.is_empty() {
@@ -579,35 +623,38 @@ pub async fn flash_custom_mbr_layout(
     .with_mbr_override(mbr_bytes)
     .with_partition_download_files(dl_map);
 
-    emit_ai_sync(
-        &app,
+    emit_task_sync(
+        &app, owner,
         "gui",
         "flash",
         "started",
         format!("Flashing custom MBR layout from {}", firmware_path),
     );
     let app_clone = app.clone();
-    let cancel_flag = state.cancel_flash_flag.clone();
+    let task_owner = owner.to_owned();
+    let cancel_flag = busy.cancel.clone();
     let fw_path = PathBuf::from(&firmware_path);
     let result = tokio::task::spawn_blocking(move || {
         let mut packer = OpenixPacker::new();
         packer
             .load(&fw_path)
             .map_err(|e| format!("加载固件失败: {}", e))?;
-        execute_openix_flash_sync(&app_clone, packer, request, &cancel_flag)
+        execute_openix_flash_sync(&app_clone, &task_owner, packer, request, &cancel_flag)
     })
     .await
     .map_err(|e| format!("扇区刷写任务异常: {}", e))?;
 
+    record_flash_result(&app, owner, &firmware_path, "custom-mbr", result.is_ok(),
+        result.as_ref().err().cloned().unwrap_or_else(|| "Custom partition layout written".into()));
     match &result {
-        Ok(()) => emit_ai_sync(
-            &app,
+        Ok(()) => emit_task_sync(
+            &app, owner,
             "gui",
             "flash",
             "completed",
             format!("Custom MBR flash completed: {}", firmware_path),
         ),
-        Err(err) => emit_ai_sync(&app, "gui", "flash", "error", err.clone()),
+        Err(err) => emit_task_sync(&app, owner, "gui", "flash", "error", err.clone()),
     }
     result
 }
@@ -629,9 +676,10 @@ fn parse_raw_storage(value: &str) -> Result<RawStorage, String> {
     }
 }
 
-pub(crate) async fn run_raw_flash_image_unlocked(
+async fn run_raw_flash_image_unlocked(
     app: &AppHandle,
-    state: &AppState,
+    busy: crate::state::BusyGuard,
+    owner: &str,
     source: &str,
     boot_firmware: String,
     raw_image: String,
@@ -654,8 +702,8 @@ pub(crate) async fn run_raw_flash_image_unlocked(
         verbose: true,
     };
 
-    emit_ai_sync(
-        app,
+    emit_task_sync(
+        app, owner,
         source,
         "raw",
         "started",
@@ -663,23 +711,26 @@ pub(crate) async fn run_raw_flash_image_unlocked(
     );
 
     let app_clone = app.clone();
-    let cancel_flag = state.cancel_flash_flag.clone();
+    let task_owner = owner.to_owned();
+    let cancel_flag = busy.cancel.clone();
     let result = tokio::task::spawn_blocking(move || {
         let (packer, request) = prepare_raw_flash(&raw_options)?;
-        execute_openix_flash_sync(&app_clone, packer, request, &cancel_flag)
+        execute_openix_flash_sync(&app_clone, &task_owner, packer, request, &cancel_flag)
     })
     .await
     .map_err(|e| format!("Raw 刷写任务异常: {}", e))?;
 
+    record_flash_result(app, owner, &raw_image, &mode, result.is_ok(),
+        result.as_ref().err().cloned().unwrap_or_else(|| "Raw image written".into()));
     match &result {
-        Ok(()) => emit_ai_sync(
-            app,
+        Ok(()) => emit_task_sync(
+            app, owner,
             source,
             "raw",
             "completed",
             format!("Raw flash completed: {}", raw_image),
         ),
-        Err(err) => emit_ai_sync(app, source, "raw", "error", err.clone()),
+        Err(err) => emit_task_sync(app, owner, source, "raw", "error", err.clone()),
     }
     result
 }
@@ -687,6 +738,7 @@ pub(crate) async fn run_raw_flash_image_unlocked(
 pub async fn run_raw_flash_image(
     app: &AppHandle,
     state: &AppState,
+    owner: &str,
     source: &str,
     boot_firmware: String,
     raw_image: String,
@@ -696,10 +748,11 @@ pub async fn run_raw_flash_image(
     bus: Option<u8>,
     port: Option<u8>,
 ) -> Result<(), String> {
-    let _busy = state.try_acquire_busy("raw")?;
+    let busy = state.acquire_for(owner, "raw")?;
     run_raw_flash_image_unlocked(
         app,
-        state,
+        busy,
+        owner,
         source,
         boot_firmware,
         raw_image,
@@ -714,6 +767,7 @@ pub async fn run_raw_flash_image(
 
 #[tauri::command]
 pub async fn raw_flash_image(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     boot_firmware: String,
@@ -727,6 +781,7 @@ pub async fn raw_flash_image(
     run_raw_flash_image(
         &app,
         &state,
+        window.label(),
         "gui",
         boot_firmware,
         raw_image,

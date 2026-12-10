@@ -1,6 +1,7 @@
+import { workspaceKey } from "../workspaceWindow";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { FlashPlanDialog, type FlashPlan } from "./FlashPlanDialog";
 import { efexDeviceLabel, type FelDevice } from "../components/TopBar";
 import { useTranslation } from "react-i18next";
@@ -12,16 +13,16 @@ import { BootCheckSettingsPanel, useBootCheckSettings, type BootCheckRequest } f
 interface FirmwareFlashProps {
   active?: boolean;
   firmwarePath: string;
+  adbTargets: { label: string; target: string }[];
   felDevices: FelDevice[];
   inspectInfo: SharedImageInspectResult | null;
   isFlashing: boolean;
   onFlashingChange: (flashing: boolean) => void;
-  onFlashComplete?: (status: "completed" | "error", mode: string, message: string) => void;
   onLog: (msg: string) => void;
 }
 
 export function FirmwareFlash(props: FirmwareFlashProps) {
-  const { active = true, onFlashComplete, ...flashProps } = props;
+  const { active = true, ...flashProps } = props;
   const { isFlashing } = flashProps;
   const { t } = useTranslation();
   const [advanced, setAdvanced] = useState(false);
@@ -54,7 +55,6 @@ export function FirmwareFlash(props: FirmwareFlashProps) {
         <StandardFlash
           {...flashProps}
           active={active && !advanced}
-          onFlashComplete={onFlashComplete}
         />
       </div>
       <div className={advanced ? "min-h-0 flex-1" : "hidden"}>
@@ -97,17 +97,16 @@ interface FlashResult {
 function StandardFlash({
   active = true,
   firmwarePath,
-  felDevices,
+  adbTargets, felDevices,
   inspectInfo,
   isFlashing,
   onFlashingChange,
-  onFlashComplete,
   onLog,
 }: FirmwareFlashProps) {
   const { t } = useTranslation();
   const [selected, setSelected] = useState<string[]>([]);
   const [mode, setMode] = useState<FlashMode | "">(() => {
-    const saved = localStorage.getItem("flash_mode");
+    const saved = localStorage.getItem(workspaceKey("flash_mode"));
     return saved === "keep_data" || saved === "partition_erase" || saved === "partition" ? saved : "";
   });
   const partitionOnly = mode === "partition";
@@ -118,7 +117,7 @@ function StandardFlash({
   const targetSelected = Boolean(devicePair && felDevices.filter((device) => device.id === deviceId).length === 1);
   const [verify, setVerify] = useState(true);
   const [postAction, setPostAction] = useState<"reboot" | "poweroff">("reboot");
-  const bootSettings = useBootCheckSettings();
+  const bootSettings = useBootCheckSettings(adbTargets);
   const bootSettingsPending = postAction === "reboot" && bootSettings.dirty;
   const startBlock = !firmwarePath ? "flash.pickFirmwareHint"
     : !mode ? "flash.selectMode"
@@ -155,7 +154,7 @@ function StandardFlash({
   }, [inspectInfo]);
 
   useEffect(() => {
-    const unlistenProgress = listen<{
+    const unlistenProgress = getCurrentWindow().listen<{
       partition: string;
       written: number;
       total: number;
@@ -169,7 +168,7 @@ function StandardFlash({
         percent: e.payload.percent,
       });
     });
-    const unlistenLog = listen<{ stage: string; level: string; message: string }>(
+    const unlistenLog = getCurrentWindow().listen<{ stage: string; level: string; message: string }>(
       "flash-log",
       (e) => {
         if (!active || !e.payload?.message) return;
@@ -177,11 +176,11 @@ function StandardFlash({
         appendFlashLine(`[${e.payload.stage || "FLASH"}] ${warnTag}${e.payload.message}`);
       }
     );
-    const unlistenResult = listen<FlashResult>("standard-flash-result", (e) => {
+    const unlistenResult = getCurrentWindow().listen<FlashResult>("standard-flash-result", (e) => {
       setResult(e.payload);
       setVerifyingBoot(false);
     });
-    const unlistenVerifying = listen("standard-flash-verifying", () => setVerifyingBoot(true));
+    const unlistenVerifying = getCurrentWindow().listen("standard-flash-verifying", () => setVerifyingBoot(true));
     return () => {
       unlistenVerifying.then((fn) => fn());
       unlistenResult.then((fn) => fn());
@@ -231,11 +230,8 @@ function StandardFlash({
         options: { ...options, confirm_plan: plan.id },
       });
       setResult(report);
-      const completed = report.flash.status === "completed";
-      const bootOk = report.boot.status === "passed" || report.boot.status === "skipped";
       const msg = report.flash.error || `${t(`flash.result.flash_${report.flash.status}`)} · ${t("flash.result.boot")} ${t(`flash.result.${report.boot.status}`)}`;
       pushLog(msg);
-      onFlashComplete?.(completed && bootOk ? "completed" : "error", options.mode, msg);
     } catch (err) {
       const msg = String(err);
       setErrorMsg(msg);
@@ -301,7 +297,7 @@ function StandardFlash({
                 onChange={(e) => {
                   const next = e.target.value as FlashMode;
                   setMode(next);
-                  localStorage.setItem("flash_mode", next);
+                  localStorage.setItem(workspaceKey("flash_mode"), next);
                 }}
                 className="ui-select w-full"
               >

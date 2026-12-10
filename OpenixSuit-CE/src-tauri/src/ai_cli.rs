@@ -1,4 +1,5 @@
 mod plugin;
+mod history;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -18,6 +19,10 @@ struct Cli {
     /// IPC server host:port
     #[arg(long, default_value = DEFAULT_ADDR, global = true)]
     addr: String,
+
+    /// Run the command using the named device workspace and its bound connections
+    #[arg(long, global = true)]
+    workspace: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -56,14 +61,14 @@ enum Commands {
     FesExit {
         /// USB device ID from status, e.g. bus:1-port:3
         #[arg(long)]
-        device_id: String,
+        device_id: Option<String>,
         #[arg(long, value_enum)]
         action: crate::efex::FesExitAction,
     },
     /// List partitions read from the selected device in FES mode
     PartitionList {
         #[arg(long)]
-        device_id: String,
+        device_id: Option<String>,
         /// Matching IMAGEWTY firmware used only to load the temporary FES program in FEL
         #[arg(long, value_parser = absolute_path)]
         boot_firmware: Option<PathBuf>,
@@ -71,7 +76,7 @@ enum Commands {
     /// Export one or more device partitions as raw binary files
     PartitionRead {
         #[arg(long)]
-        device_id: String,
+        device_id: Option<String>,
         #[arg(long, value_parser = absolute_path)]
         boot_firmware: Option<PathBuf>,
         /// Partition name; repeat to export more than one
@@ -192,6 +197,10 @@ enum Commands {
     /// Open a serial session in the running desktop app
     SerialOpen {
         port_name: String,
+        #[arg(long)]
+        workspace_id: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(long, default_value_t = 115200)]
         baud_rate: u32,
         #[arg(long, default_value = "")]
@@ -208,13 +217,26 @@ enum Commands {
         #[arg(long)]
         tail: Option<usize>,
     },
+    /// List device workspace IDs and their bindings
+    Workspaces,
+    /// Create or replace one device workspace from its JSON definition
+    WorkspaceSave { json_file: PathBuf },
+    /// Remove a workspace configuration and retain its historical files
+    WorkspaceRemove { id: String },
+    /// Manage and search the desktop application's historical log files
+    LogHistory {
+        #[command(subcommand)]
+        command: history::HistoryCommand,
+    },
     /// List saved log profiles
     LogProfiles,
+    /// Remove a saved preset while retaining captured logs
+    LogProfileDelete { id: String },
     /// Save one log profile from a JSON file or stdin (-)
     LogProfileSave { json_file: PathBuf },
     /// Read or change the live log workspace in the running desktop
     LogUi {
-        #[arg(value_parser = ["get", "pane-set", "layout-set", "bridge-set", "highlight-set"])]
+        #[arg(value_parser = ["get", "pane-set", "layout-set", "bridge-set", "highlight-set", "pane-add", "pane-copy", "pane-remove", "pane-start", "pane-stop", "profile-load"])]
         action: String,
         /// Settings patch in a JSON file, or '-' for stdin (required for setters)
         json_file: Option<PathBuf>,
@@ -224,21 +246,27 @@ enum Commands {
     /// Patch log directory or storage policy using a JSON file or stdin (-)
     LogStorageSave { json_file: PathBuf },
     /// List the desktop app's active serial and ADB log sessions
-    LogSessions,
+    LogSessions { #[arg(long)] workspace_id: Option<String> },
     /// Start capturing a source from a saved log profile
     LogStart {
         profile_id: String,
+        #[arg(long)]
+        workspace_id: Option<String>,
         /// Exact source label from the saved profile
         source: String,
     },
     /// Stop an active log session
     LogStop { session_id: String },
     /// Start two-way forwarding between the serial ports in a saved profile
-    BridgeStart { profile_id: String },
+    BridgeStart {
+        profile_id: String,
+        #[arg(long)]
+        workspace_id: Option<String>,
+    },
     /// Stop two-way serial forwarding
-    BridgeStop,
+    BridgeStop { #[arg(long)] workspace_id: Option<String> },
     /// Show the active serial bridge
-    BridgeStatus,
+    BridgeStatus { #[arg(long)] workspace_id: Option<String> },
     /// Send data to an active serial session
     SerialSend {
         session_id: String,
@@ -274,6 +302,44 @@ enum Commands {
     RuleSave { json_file: PathBuf },
     /// List recorded trigger incident reports
     Incidents,
+}
+
+fn log_origin(workspace: Option<String>, label: Option<String>) -> Option<Value> {
+    let mut origin = Map::new();
+    if let Some(id) = workspace { origin.insert("workspace_id".into(), Value::String(id)); }
+    if let Some(label) = label { origin.insert("channel".into(), Value::String(label)); }
+    (!origin.is_empty()).then_some(Value::Object(origin))
+}
+
+impl Cli {
+    fn validate_target(&self) -> Result<(), &'static str> {
+        match &self.command {
+            Commands::FesExit { device_id, .. } | Commands::PartitionList { device_id, .. }
+            | Commands::PartitionRead { device_id, .. }
+                if device_id.as_deref().unwrap_or("").is_empty() && self.workspace.as_deref().unwrap_or("").is_empty() =>
+            {
+                Err("Specify --device-id or --workspace to select a device")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn add_workspace(path: String, workspace: Option<&str>) -> String {
+    match workspace {
+        Some(id) => {
+            let separator = if path.contains('?') { '&' } else { '?' };
+            format!("{path}{separator}workspace={}", percent_encode(id))
+        }
+        None => path,
+    }
+}
+
+fn workspace_route(path: &str, workspace_id: Option<String>) -> String {
+    match workspace_id {
+        Some(id) => format!("{path}?workspace_id={}", percent_encode(&id)),
+        None => path.to_owned(),
+    }
 }
 
 fn percent_encode(input: &str) -> String {
@@ -319,7 +385,7 @@ fn absolute_path(value: &str) -> Result<PathBuf, String> {
 fn send_http(addr: &str, method: &str, path: &str, body: Option<Value>) -> Result<(u16, Value), String> {
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| format!("Failed to connect to OpenixSuit-CE IPC ({}): {}", addr, e))?;
-    let read_timeout = match path {
+    let read_timeout = match path.split('?').next().unwrap_or(path) {
         "/api/partition-read/export" => None,
         "/api/flash/execute" => Some(Duration::from_secs(720)),
         _ => Some(Duration::from_secs(600)),
@@ -387,6 +453,10 @@ where
     T: Into<OsString> + Clone,
 {
     let cli = Cli::parse_from(itr);
+    if let Err(error) = cli.validate_target() {
+        println!("{}", json!({"ok":false,"error":error}));
+        return ExitCode::FAILURE;
+    }
 
     let (method, path, payload): (&str, String, Option<Value>) = match cli.command {
         Commands::Status => ("GET", "/api/status".to_string(), None),
@@ -568,9 +638,11 @@ where
             "/api/efel/exec".to_string(),
             Some(json!({ "address": address })),
         ),
-        Commands::Plugin { command } => return plugin::run(&cli.addr, command),
+        Commands::Plugin { command } => return plugin::run(&cli.addr, command, cli.workspace.as_deref()),
         Commands::SerialPorts => ("GET", "/api/serial/ports".to_string(), None),
         Commands::SerialOpen {
+            workspace_id,
+            label,
             port_name,
             baud_rate,
             session_id,
@@ -580,6 +652,7 @@ where
             Some(json!({
                 "port_name": port_name,
                 "baud_rate": baud_rate,
+                "origin": log_origin(workspace_id, label),
                 "session_id": session_id,
             })),
         ),
@@ -650,6 +723,7 @@ where
         }
         Commands::Rules => ("GET", "/api/triggers/rules".to_string(), None),
         Commands::PowerProfiles => ("GET", "/api/power/profiles".to_string(), None),
+        Commands::LogProfileDelete {id} => ("POST", "/api/log-profiles/remove".to_owned(), Some(json!({"id":id}))),
         Commands::LogProfiles => ("GET", "/api/log-profiles".to_string(), None),
         Commands::LogStorage => ("GET", "/api/log-storage".to_string(), None),
         Commands::LogUi { ref action, ref json_file } => {
@@ -670,29 +744,42 @@ where
                 }
             }
         }
-        Commands::LogSessions => ("GET", "/api/log-sessions".to_string(), None),
-        Commands::LogStart { profile_id, source } => (
+        Commands::WorkspaceRemove { id } => ("POST", "/api/workspaces/remove".into(), Some(json!({"id":id}))),
+        Commands::Workspaces => ("GET", "/api/workspaces".to_owned(), None),
+        Commands::LogHistory { command } => {
+            match command.request() {
+                Ok(request) => ("POST", "/api/log-history".to_owned(), Some(request)),
+                Err(error) => {
+                    println!("{}", json!({"ok":false,"error":error}));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Commands::LogSessions { workspace_id } => ("GET", workspace_route("/api/log-sessions", workspace_id), None),
+        Commands::LogStart { profile_id, source, workspace_id } => (
             "POST",
             "/api/log-sessions/start".to_string(),
-            Some(json!({ "profile_id": profile_id, "source": source })),
+            Some(json!({ "profile_id": profile_id, "source": source, "origin":log_origin(workspace_id, None) })),
         ),
         Commands::LogStop { session_id } => (
             "POST",
             "/api/log-sessions/stop".to_string(),
             Some(json!({ "session_id": session_id })),
         ),
-        Commands::BridgeStart { profile_id } => (
+        Commands::BridgeStart { profile_id, workspace_id } => (
             "POST",
             "/api/serial/bridge/start".to_string(),
-            Some(json!({ "profile_id": profile_id })),
+            Some(json!({ "profile_id": profile_id,"origin":log_origin(workspace_id,None) })),
         ),
-        Commands::BridgeStop => ("POST", "/api/serial/bridge/stop".to_string(), None),
-        Commands::BridgeStatus => ("GET", "/api/serial/bridge".to_string(), None),
-        Commands::RuleSave { ref json_file }
+        Commands::BridgeStop { workspace_id } => ("POST", workspace_route("/api/serial/bridge/stop", workspace_id), None),
+        Commands::BridgeStatus { workspace_id } => ("GET", workspace_route("/api/serial/bridge", workspace_id), None),
+        Commands::WorkspaceSave { ref json_file }
+        | Commands::RuleSave { ref json_file }
         | Commands::PowerProfileSave { ref json_file }
         | Commands::LogStorageSave { ref json_file }
         | Commands::LogProfileSave { ref json_file } => {
             let path = match cli.command {
+                Commands::WorkspaceSave { .. } => "/api/workspaces/upsert",
                 Commands::RuleSave { .. } => "/api/triggers/rules",
                 Commands::PowerProfileSave { .. } => "/api/power/profiles",
                 Commands::LogStorageSave { .. } => "/api/log-storage",
@@ -709,6 +796,7 @@ where
         Commands::Incidents => ("GET", "/api/triggers/incidents".to_string(), None),
     };
 
+    let path = add_workspace(path, cli.workspace.as_deref());
     match send_http(&cli.addr, method, &path, payload) {
         Ok((status, val)) => {
             println!(
@@ -736,8 +824,17 @@ pub fn run() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
+    use super::{add_workspace, Cli};
     use clap::{error::ErrorKind, Parser};
+
+    #[test]
+    fn workspace_can_supply_a_unique_partition_device_and_preserves_existing_query() {
+        assert!(Cli::try_parse_from(["ai", "partition-list"]).unwrap().validate_target().is_err());
+        assert!(Cli::try_parse_from(["ai", "--workspace", "A", "partition-list"]).unwrap().validate_target().is_ok());
+        assert!(Cli::try_parse_from(["ai", "partition-list", "--device-id", "bus:1-port:2"]).unwrap().validate_target().is_ok());
+        assert_eq!(add_workspace("/api/monitor/metrics?sample_ms=1000".into(), Some("A B")),
+            "/api/monitor/metrics?sample_ms=1000&workspace=A%20B");
+    }
 
     #[test]
     fn standard_flash_requires_mode_and_one_confirmation_route() {

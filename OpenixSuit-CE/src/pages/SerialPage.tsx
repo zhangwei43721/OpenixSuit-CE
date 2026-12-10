@@ -1,20 +1,21 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { workspaceAdbSlots, workspaceSerialPorts } from "../utils/workspaceBindings";
+import { savedWorkspacePanes, workspacePanesKey } from "./logWorkspaceStorage";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
+import { confirm, save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import {
   Cable,
   ChevronDown,
   ChevronUp,
-  Clock,
+  Copy,
   Download,
   Eye,
   EyeOff,
-  FileText,
   History,
-  Palette,
   Plug,
   PlugZap,
   Plus,
@@ -31,6 +32,7 @@ import { adbDeviceKey, adbDeviceOnline, adbSerialAmbiguous, resolveAdbDevice, ty
 import { isAtLogEnd, LogViewport } from "../components/LogViewport";
 import {
   DeviceWorkspace,
+  LogOrigin,
   LogProfile,
   LogProfileSource,
   LogSession,
@@ -40,7 +42,6 @@ import {
   SerialFormat,
   SerialLineCoding,
   SerialLineEnding,
-  SerialLogEntry,
   SerialPortInfo,
   SerialSessionInfo,
   SerialViewOptions,
@@ -49,6 +50,7 @@ import { AnsiText, stripAnsi } from "../utils/ansi";
 import { configuredHighlightRules, detectLogLevelFormat, type LogHighlightRule } from "../utils/logHighlight";
 import { useAdbLogOutput, type AdbLogStream } from "./useAdbLogOutput";
 import { SerialBridgePanel, type BridgeSettingsHandle } from "./SerialBridgePanel";
+import LogHistoryPage from "./LogHistoryPage";
 import { LogProfileControls } from "./LogProfileControls";
 import { BAUD_RATES, SerialPaneSettings } from "./SerialPaneSettings";
 import { PaneSettingsPopover } from "./PaneSettingsPopover";
@@ -61,6 +63,7 @@ import { findSerialPort, portHasName, readSerialPortBinding, type SerialPortBind
 
 interface SerialPageProps {
   activeWorkspace?: DeviceWorkspace | null;
+  workspaces?: DeviceWorkspace[];
   adbDevices: AdbDevice[];
   selectedAdbSerial: string;
   onRefreshDevices: () => Promise<unknown>;
@@ -71,6 +74,10 @@ type LogPanePanel = "search" | "command";
 
 export interface SerialPaneState {
   paneId: string;
+  pendingConnection?: string;
+  workspaceId: string;
+  profileId?: string;
+  profileName?: string;
   label?: string;
   source: "serial" | "adb";
   adbSerial: string;
@@ -142,17 +149,17 @@ const defaultCoding = (): SerialLineCoding => ({
 
 const MAX_BUFFER_LINES = 4000;
 const LOG_COLUMNS_KEY = "openix_log_columns";
-const LOG_PANES_KEY = "openix_log_panes_v1";
+
 
 const PANE_SETTING_KEYS = [
-  "paneId", "label", "source", "adbSerial", "adbCommand", "portName", "serialBinding", "baudRate", "customBaud",
+  "paneId", "pendingConnection", "workspaceId", "profileId", "profileName", "label", "source", "adbSerial", "adbCommand", "portName", "serialBinding", "baudRate", "customBaud",
   "coding", "charset", "receiveFormat", "sendFormat", "hidden", "showTimestamps",
   "ansiEnabled", "highlightRules", "levelColors", "autoScroll", "filterOnly", "searchQuery", "lineEnding", "resumeConnected",
 ] as const satisfies readonly (keyof SerialPaneState)[];
 
-function loadPaneSettings(): SerialPaneState[] | null {
+function loadPaneSettings(workspaceId: string): SerialPaneState[] | null {
   try {
-    const saved: unknown = JSON.parse(localStorage.getItem(LOG_PANES_KEY) ?? "null");
+    const saved: unknown = savedWorkspacePanes(workspaceId);
     if (!Array.isArray(saved)) return null;
     const ids = new Set<string>();
     return saved.flatMap((item) => {
@@ -181,21 +188,11 @@ function formatNowTime(): string {
   return d.toTimeString().slice(0, 8);
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function formatUnixSecs(secs: number): string {
-  if (!secs) return "-";
-  return new Date(secs * 1000).toLocaleString();
-}
-
 function createPane(portName = "", baudRate = 115200, label?: string): SerialPaneState {
   return {
     paneId: `pane-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     label,
+    workspaceId: "",
     source: "serial",
     adbSerial: "",
     adbCommand: "",
@@ -310,27 +307,42 @@ function attachLogSession(
   adbDevices: AdbDevice[],
 ): SerialPaneState[] {
   let index = panes.findIndex((pane) => pane.sessionId === session.id);
-  const sourcePane = createProfilePane({ ...session, label: session.label || "" });
+  const origin = session.origin;
+  const sourcePane = {
+    ...createProfilePane({ ...session, label: origin?.channel || session.label || "" }),
+    workspaceId: origin?.workspace_id || "",
+    profileId: origin?.profile_id || undefined,
+    profileName: origin?.profile_name || undefined,
+  };
+  if (index < 0 && origin?.channel_id) {
+    index = panes.findIndex((pane) => pane.workspaceId === sourcePane.workspaceId &&
+      pane.paneId === origin.channel_id && !pane.sessionId);
+  }
   const livePort = session.type === "serial" ? findSerialPort(ports, session.port_name) : undefined;
   if (index < 0) {
     const matches = (pane: SerialPaneState) => {
-      if (pane.sessionId || pane.connecting || pane.stopping) return false;
+      if (pane.workspaceId !== sourcePane.workspaceId || pane.sessionId || pane.connecting || pane.stopping) return false;
       if (session.type === "serial" && livePort) {
         return pane.source === "serial" && pane.baudRate === session.baud_rate &&
           findSerialPort(ports, pane.portName, pane.serialBinding) === livePort;
       }
       return matchesProfilePane(pane, sourcePane, selectedAdbSerial, adbDevices);
     };
-    index = panes.findIndex((pane) => pane.resumeConnected && matches(pane));
+    if (origin?.channel || session.label) {
+      index = panes.findIndex((pane) => pane.label === (origin?.channel || session.label) && matches(pane));
+    }
+    if (index < 0) index = panes.findIndex((pane) => pane.resumeConnected && matches(pane));
     if (index < 0) index = panes.findIndex(matches);
   }
-  if (index < 0) index = panes.findIndex((pane) => emptyPane(pane) && !pane.panel);
+  if (index < 0) index = panes.findIndex((pane) => emptyPane(pane) && pane.workspaceId === sourcePane.workspaceId && !pane.panel);
 
   const existing = panes[index];
   const next = {
     ...sourcePane,
     ...existing,
-    label: existing?.label || session.label || undefined,
+    label: existing?.label || sourcePane.label || undefined,
+    profileId: sourcePane.profileId ?? existing?.profileId,
+    profileName: sourcePane.profileName ?? existing?.profileName,
     source: sourcePane.source,
     sessionId: session.id,
     connected: true,
@@ -430,6 +442,7 @@ export function SerialPage(props: SerialPageProps) {
 
 function SerialPageContent({
   activeWorkspace,
+  workspaces = [],
   adbDevices,
   selectedAdbSerial,
   onRefreshDevices,
@@ -441,7 +454,27 @@ function SerialPageContent({
 
   const [subView, setSubView] = useState<"live" | "logs" | "bridge" | "settings">("live");
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
-  const bridgeSettingsRef = useRef<BridgeSettingsHandle>(null);
+  const workspaceId = activeWorkspace?.id || "";
+  const bridges = useRef(new Map<string, BridgeSettingsHandle>());
+  const paneKey = workspacePanesKey(workspaceId);
+  const profileKey = `openix_log_applied_profile:${workspaceId}`;
+  const [appliedProfiles, setAppliedProfiles] = useState<Record<string, { id: string; name: string }>>(() => {
+    try {
+      const raw = localStorage.getItem(profileKey);
+      const profile = raw === null
+        ? JSON.parse(localStorage.getItem("openix_log_applied_profiles") || "{}")?.[workspaceId]
+        : JSON.parse(raw);
+      return profile ? { [workspaceId]: profile } : {};
+    } catch { return {}; }
+  });
+  const appliedProfileRef = useRef(appliedProfiles);
+  appliedProfileRef.current = appliedProfiles;
+  const rememberProfile = (scope: string, profile: LogProfile) => {
+    setAppliedProfiles((previous) => ({ ...previous, [scope]: { id: profile.id, name: profile.name } }));
+  };
+  useEffect(() => {
+    localStorage.setItem(profileKey, JSON.stringify(appliedProfiles[workspaceId] ?? null));
+  }, [appliedProfiles, workspaceId, profileKey]);
   const [paneSettings, setPaneSettings] = useState<{ paneId: string; anchor: HTMLButtonElement } | null>(null);
   const paneSettingsId = useId();
   const closePaneSettings = useCallback(() => setPaneSettings(null), []);
@@ -457,46 +490,102 @@ function SerialPageContent({
     bridgeSettingsHost.focus({ preventScroll: true });
   }, [bridgeSettingsHost, subView]);
   const [enlargedPaneId, setEnlargedPaneId] = useState<string | null>(null);
-  const [columnCount, setColumnCount] = useState(() => {
-    const saved = Number(localStorage.getItem(LOG_COLUMNS_KEY));
-    return saved === 3 || saved === 4 ? saved : 2;
-  });
+  const readColumns = (id: string) => {
+    const value = Number(localStorage.getItem(id ? `${LOG_COLUMNS_KEY}:${id}` : LOG_COLUMNS_KEY));
+    return value === 3 || value === 4 ? value : 2;
+  };
+  const [columnCounts, setColumnCounts] = useState<Record<string, number>>({});
+  const columnCount = columnCounts[workspaceId] ?? readColumns(workspaceId);
+  const saveColumns = (id: string, columns: number) => {
+    localStorage.setItem(id ? `${LOG_COLUMNS_KEY}:${id}` : LOG_COLUMNS_KEY, String(columns));
+    setColumnCounts((previous) => ({ ...previous, [id]: columns }));
+  };
   const [ports, setPorts] = useState<SerialPortInfo[]>([]);
+  const boundSlot = (name: string) => !name ? undefined : activeWorkspace?.serial_ports.find((slot) => slot.port_name === name ||
+    !!findSerialPort(ports, slot.port_name, slot.binding) && findSerialPort(ports, slot.port_name, slot.binding) === findSerialPort(ports, name));
   const [loadingPorts, setLoadingPorts] = useState(false);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
 
   const [panes, setPanes] = useState<SerialPaneState[]>(() => {
-    const saved = loadPaneSettings();
+    const saved = loadPaneSettings(workspaceId);
     if (saved) return saved;
-    if (activeWorkspace?.serial_ports?.length) {
-      return activeWorkspace.serial_ports.map(
-        (slot) => createPane(slot.port_name, slot.baud_rate || 115200, slot.label)
-      );
-    }
-    return [createPane()];
+    const slots = activeWorkspace?.serial_ports ?? [];
+    return (slots.length ? slots.map((slot) => ({ ...createPane(slot.port_name, slot.baud_rate || 115200, slot.label), coding: slot.line_coding ?? defaultCoding(), serialBinding: slot.binding })) : [createPane()])
+      .map((pane) => ({ ...pane, workspaceId }));
   });
+  useEffect(() => {
+    if (!activeWorkspace) return;
+    setPanes((previous) => previous.map((pane) => {
+      if (pane.sessionId) return pane;
+      if (pane.pendingConnection && pane.source === "adb" && !pane.adbSerial) {
+        const target = activeWorkspace.adb_targets?.find(slot => slot.label === pane.pendingConnection)?.target;
+        return target ? { ...pane, adbSerial: target, pendingConnection: undefined } : pane;
+      }
+      if (pane.source !== "serial") return pane;
+      if (pane.pendingConnection && !pane.portName) {
+        const target = activeWorkspace.serial_ports.find(slot => slot.label === pane.pendingConnection);
+        return target?.port_name ? { ...pane, portName: target.port_name, baudRate: target.baud_rate,
+          coding: target.line_coding ?? defaultCoding(), serialBinding: target.binding, pendingConnection: undefined } : pane;
+      }
+      const slot = boundSlot(pane.portName);
+      return slot ? { ...pane, baudRate: slot.baud_rate, customBaud: !BAUD_RATES.includes(slot.baud_rate),
+        coding: slot.line_coding ?? defaultCoding(), serialBinding: slot.binding ?? pane.serialBinding } : pane;
+    }));
+  }, [activeWorkspace, ports]);
+  const workspacePanes = panes;
+  useEffect(() => {
+    let mounted = true;
+    const subscription = listen<DeviceWorkspace[]>("workspaces-changed", ({ payload }) => {
+      if (!mounted) return;
+      const ids = new Set(["", ...payload.map((entry) => entry.id)]);
+      setPanes((previous) => previous.filter((pane) => ids.has(pane.workspaceId) || !!pane.sessionId));
+      setAppliedProfiles((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => ids.has(id))));
+    });
+    return () => {
+      mounted = false;
+      void subscription.then((off) => off()).catch(() => {});
+    };
+  }, []);
+  useEffect(() => {
+    let mounted = true;
+    let revision = 0;
+    const reconcile = async () => {
+      const request = ++revision;
+      const list = await invoke<LogProfile[]>("log_profiles_list");
+      if (!mounted || request !== revision) return;
+      const byId = new Map(list.map((profile) => [profile.id, profile]));
+      setAppliedProfiles((previous) => Object.fromEntries(Object.entries(previous).flatMap(([scope, saved]) => {
+        const profile = byId.get(saved.id);
+        return profile ? [[scope, { id: profile.id, name: profile.name }]] : [];
+      })));
+      setPanes((previous) => previous.map((pane) => {
+        if (!pane.profileId) return pane;
+        const profile = byId.get(pane.profileId);
+        return profile?.name === pane.profileName ? pane : {
+          ...pane, profileId: profile?.id, profileName: profile?.name,
+        };
+      }));
+    };
+    const subscription = listen("log-profiles-changed", () => {
+      void reconcile().catch((cause) => onLog(String(cause)));
+    });
+    return () => {
+      mounted = false;
+      void subscription.then((off) => off()).catch(() => {});
+    };
+  }, [onLog]);
+  const runningCount = workspacePanes.filter(pane => pane.connected).length;
 
   const paneSettingsSnapshot = serializePaneSettings(panes);
   useLayoutEffect(() => {
     try {
-      if (localStorage.getItem(LOG_PANES_KEY) !== paneSettingsSnapshot) {
-        localStorage.setItem(LOG_PANES_KEY, paneSettingsSnapshot);
+      if (localStorage.getItem(paneKey) !== paneSettingsSnapshot) {
+        localStorage.setItem(paneKey, paneSettingsSnapshot);
       }
     } catch (error) {
       onLog(`Failed to save log pane settings: ${String(error)}`);
     }
-  }, [paneSettingsSnapshot, onLog]);
-
-  // Saved Log Browser state
-  const [logFiles, setLogFiles] = useState<SerialLogEntry[]>([]);
-  const [loadingLogs, setLoadingLogs] = useState(false);
-  const [selectedLogFile, setSelectedLogFile] = useState<SerialLogEntry | null>(null);
-  const [logContent, setLogContent] = useState("");
-  const [loadingLogContent, setLoadingLogContent] = useState(false);
-  const logReadRevision = useRef(0);
-  const [logSearch, setLogSearch] = useState("");
-  const [logAnsi, setLogAnsi] = useState(true);
-  const [logShowTimestamps, setLogShowTimestamps] = useState(true);
+  }, [paneSettingsSnapshot, paneKey, onLog]);
 
   const scrollRefs = useRef<Record<string, HTMLDivElement>>({});
   const formatScrollPositions = useRef<Record<string, Partial<Record<SerialFormat, number>>>>({});
@@ -523,13 +612,14 @@ function SerialPageContent({
     if (!quiet) setLoadingPorts(true);
     try {
       const list = await invoke<SerialPortInfo[]>("serial_list_ports");
-      setPorts(Array.isArray(list) ? list : []);
+      const discovered = Array.isArray(list) ? list : [];
+      setPorts(activeWorkspace ? workspaceSerialPorts(activeWorkspace, discovered) : discovered);
     } catch (err) {
       if (!quiet) onLog(`serial_list_ports error: ${String(err)}`);
     } finally {
       if (!quiet) setLoadingPorts(false);
     }
-  }, [onLog]);
+  }, [onLog, activeWorkspace]);
 
   const syncExistingSessions = useCallback(async () => {
     const changedIds = new Set<string>();
@@ -538,7 +628,7 @@ function SerialPageContent({
       const sessions = await invoke<LogSession[]>("log_sessions_list");
       if (!Array.isArray(sessions) || pendingSessionSnapshot.current !== changedIds) return false;
       // 先收到的实时事件比会话列表的快照更新，优先采用实时状态。
-      const unchanged = sessions.filter((session) => !changedIds.has(session.id));
+      const unchanged = sessions.filter((session) => (session.origin?.workspace_id || "") === workspaceId && !changedIds.has(session.id));
       flushSync(() => setPanes((prev) => unchanged.reduce(
         (next, session) => attachLogSession(next, session, selectedAdbSerialRef.current, portsRef.current, adbDevicesRef.current), prev
       )));
@@ -549,7 +639,7 @@ function SerialPageContent({
     } finally {
       if (pendingSessionSnapshot.current === changedIds) pendingSessionSnapshot.current = null;
     }
-  }, [onLog]);
+  }, [onLog, workspaceId]);
 
   const refreshExistingSessions = useCallback(async () => {
     await syncExistingSessions();
@@ -612,7 +702,7 @@ function SerialPageContent({
   useEffect(() => {
     const listener = listen<SerialDataPayload>("serial-data", (event) => {
       const payload = event.payload;
-      if (!payload) return;
+      if (!payload || !panesRef.current.some((pane) => pane.sessionId === payload.session_id)) return;
       setPanes((prev) =>
         prev.map((pane) => {
           if (pane.source !== "serial" || pane.sessionId !== payload.session_id) return pane;
@@ -678,13 +768,15 @@ function SerialPageContent({
     }));
   }, []);
 
-  const adbOutput = useAdbLogOutput(onAdbChunk);
+  const ownsSession = useCallback((id: string) => panesRef.current.some((pane) => pane.sessionId === id), []);
+  const adbOutput = useAdbLogOutput(onAdbChunk, ownsSession);
 
   useEffect(() => {
     let mounted = true;
     const subscription = listen<LogSessionChange>("log-sessions-changed", ({ payload }) => {
       if (!mounted) return;
       const { kind, session, error } = payload;
+      if ((session.origin?.workspace_id || "") !== workspaceId) return;
       pendingSessionSnapshot.current?.add(session.id);
       if (kind === "started") {
         flushSync(() => setPanes((prev) => attachLogSession(
@@ -706,7 +798,7 @@ function SerialPageContent({
       pendingSessionSnapshot.current = null;
       void subscription.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, [clearDecoder, syncExistingSessions]);
+  }, [clearDecoder, syncExistingSessions, workspaceId]);
 
   useEffect(() => {
     if (sessionsLoaded && adbOutput.ready) restoreAdbRef.current(adbDevices);
@@ -714,8 +806,9 @@ function SerialPageContent({
 
   useEffect(() => {
     let mounted = true;
+    if (!sessionsLoaded) return;
     let queue = Promise.resolve();
-    const subscription = listen<LogUiRequest>("log-ui-request", ({ payload }) => {
+    const subscription = getCurrentWindow().listen<LogUiRequest>("log-ui-request", ({ payload }) => {
       queue = queue.then(async () => {
         if (!mounted) return;
         let value: unknown = null;
@@ -728,12 +821,12 @@ function SerialPageContent({
         await invoke("log_ui_reply", { id: payload.id, value, error });
       }).catch((error) => onLog(`log_ui_reply error: ${String(error)}`));
     });
-    void subscription.catch((error) => onLog(`log-ui-request error: ${String(error)}`));
+    void subscription.then(() => { if (mounted) return invoke("log_ui_ready"); }).catch((error) => onLog(`log-ui-request error: ${String(error)}`));
     return () => {
       mounted = false;
       void subscription.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, [onLog]);
+  }, [onLog, sessionsLoaded]);
 
   useLayoutEffect(() => {
     for (const pane of panes) {
@@ -798,26 +891,38 @@ function SerialPageContent({
     line?.scrollIntoView({ block: "center" });
   };
 
-  const handleLoadLogProfile = (profile: LogProfile) => {
-    if (!bridgeSettingsRef.current?.loadProfile(profile)) {
+  const handleLoadLogProfile = (profile: LogProfile, scope = workspaceId) => {
+    if (profile.workspace_id && profile.workspace_id !== scope) throw new Error(t("logWorkspace.otherProfile"));
+    if (!bridges.current.get(scope)?.loadProfile(profile)) {
       throw new Error(t("multiLog.profiles.stopBridgeToLoad"));
     }
-    const profilePanes = profile.sources.map((source) => {
-      const pane = createProfilePane(source);
+    const sources = [...profile.sources];
+    if (profile.bridge) {
+      for (const endpoint of [profile.bridge.first, profile.bridge.second]) {
+        if (!sources.some((entry) => entry.type === "serial" && entry.port_name === endpoint.port_name)) {
+          sources.push({ type: "serial", ...endpoint });
+        }
+      }
+    }
+    const profilePanes = sources.map((source) => {
+      const pane = { ...createProfilePane(source), workspaceId: scope, profileId: profile.id, profileName: profile.name };
       return source.type === "adb" ? { ...pane, adbSerial: adbTarget(source.serial, adbDevices) } : pane;
     });
     setPanes((previous) => {
-      const next = [...previous];
+      const next = previous.filter((pane) => pane.workspaceId === scope &&
+        (pane.sessionId || pane.resumeConnected || pane.connecting || pane.stopping || !pane.profileId || pane.profileId === profile.id));
+      const claimed = new Set<string>();
       for (const [index, profilePane] of profilePanes.entries()) {
-        const source = profile.sources[index];
-        const matches = (pane: SerialPaneState) => matchesProfilePane(pane, profilePane, selectedAdbSerial, adbDevices);
+        const source = sources[index];
+        const matches = (pane: SerialPaneState) => !claimed.has(pane.paneId) && matchesProfilePane(pane, profilePane, selectedAdbSerial, adbDevices);
         const activeIndex = next.findIndex((pane) => (pane.sessionId !== null || pane.connecting) && matches(pane));
         const matchingIndex = activeIndex >= 0 ? activeIndex : next.findIndex(matches);
         if (matchingIndex >= 0) {
           const pane = next[matchingIndex];
+          claimed.add(pane.paneId);
           next[matchingIndex] = {
             ...pane,
-            label: profilePane.label,
+            profileId: profile.id, profileName: profile.name, label: profilePane.label,
             highlightRules: profilePane.highlightRules,
             levelColors: profilePane.levelColors,
             ...(pane.source === "adb" && { adbSerial: profilePane.adbSerial }),
@@ -827,38 +932,28 @@ function SerialPageContent({
             }),
           };
         } else {
+          claimed.add(profilePane.paneId);
           const emptyIndex = next.findIndex(emptyPane);
           if (emptyIndex >= 0) next[emptyIndex] = profilePane;
           else next.push(profilePane);
         }
       }
-      return next;
+      return [...previous.filter((pane) => pane.workspaceId !== scope),
+        ...next.filter((pane) => claimed.has(pane.paneId) || pane.sessionId || pane.resumeConnected || (!pane.profileId && !emptyPane(pane)))];
     });
+    rememberProfile(scope, profile);
     onLog(t("multiLog.profiles.loaded", { name: profile.name }));
-  };
-
-  const handleLoadFromWorkspace = () => {
-    if (!activeWorkspace?.serial_ports?.length) return;
-    setPanes((prev) => {
-      const next = prev.filter((p) => p.source === "adb" || p.connected || p.connecting || p.stopping);
-      for (const slot of activeWorkspace.serial_ports) {
-        const already = next.some((p) => p.source === "serial" && p.portName === slot.port_name);
-        if (!already) {
-          next.push(createPane(slot.port_name, slot.baud_rate || 115200, slot.label));
-        }
-      }
-      return next.length > 0 ? next : [createPane()];
-    });
-    onLog(
-      isEn
-        ? `Loaded serial slots from workspace "${activeWorkspace.name}"`
-        : `已从工作区「${activeWorkspace.name}」加载串口配置`
-    );
   };
 
   const handleConnect = async (pane: SerialPaneState, restorePort?: SerialPortInfo) => {
     if (pane.source !== "serial" || pane.connected || pane.connecting) return;
-    const port = restorePort && !portHasName(restorePort, pane.portName) ? restorePort.port_name : pane.portName;
+    const slot = boundSlot(pane.portName);
+    const resolved = restorePort ?? (slot && findSerialPort(ports, slot.port_name, slot.binding));
+    const port = resolved && !portHasName(resolved, pane.portName) ? resolved.port_name : pane.portName;
+    if (activeWorkspace && port && !findSerialPort(ports, port, pane.serialBinding)) {
+      updatePane(pane.paneId, { error: t("logWorkspace.portUnavailable") });
+      return;
+    }
     if (!port) {
       updatePane(pane.paneId, {
         resumeConnected: false,
@@ -872,6 +967,7 @@ function SerialPageContent({
     try {
       const session = await invoke<SerialSessionInfo>("serial_open", {
         sessionId: requestedId,
+        origin: paneOrigin(pane),
         portName: port,
         baudRate: pane.baudRate,
         lineCoding: pane.coding,
@@ -889,6 +985,7 @@ function SerialPageContent({
           ? `Serial opened: ${port} @ ${pane.baudRate}`
           : `串口已连接: ${port} @ ${pane.baudRate}`
       );
+      return session.id;
     } catch (err) {
       const msg = String(err);
       setPanes((prev) => endLogSession(prev, requestedId, msg, !!restorePort));
@@ -896,27 +993,96 @@ function SerialPageContent({
     }
   };
 
-  cliSettingsHandler.current = async ({ action, params }) => {
-    const values = settingsObject(params, action);
-    const bridge = bridgeSettingsRef.current;
-    if (!bridge) throw new Error("Log settings are still loading");
+  const workspacePanePatch = (values: Record<string, unknown>, pane: SerialPaneState) => {
+    const patch = panePatch(values, pane, BAUD_RATES);
+    if (!activeWorkspace) {
+      if (patch.portName !== undefined || patch.adbSerial !== undefined) {
+        throw new Error("Open a device workspace to bind a new connection");
+      }
+      return patch;
+    }
+    if (patch.baudRate !== undefined || patch.coding !== undefined) {
+      throw new Error("Set baud rate and line coding on the workspace connection using workspace-save");
+    }
+    if (patch.portName) {
+      const slot = boundSlot(patch.portName);
+      if (!slot) throw new Error(t("logWorkspace.portUnavailable"));
+      Object.assign(patch, { portName: slot.port_name, baudRate: slot.baud_rate, coding: slot.line_coding ?? defaultCoding(), serialBinding: slot.binding });
+    }
+    if (patch.adbSerial && !workspaceAdbSlots(activeWorkspace).some((slot) => slot.target === patch.adbSerial)
+      && !resolveAdbDevice(patch.adbSerial, adbDevices)) {
+      throw new Error(t("logWorkspace.portUnavailable"));
+    }
+    return patch;
+  };
 
-    let columns = columnCount;
+  cliSettingsHandler.current = async ({ action, params }) => {
+    const { workspace_id: requested, ...values } = settingsObject(params, action);
+    const scope = requested === undefined ? workspaceId : requested === null ? "" : requested;
+    if (scope !== workspaceId) {
+      throw new Error(`Unknown workspace: ${String(scope)}`);
+    }
+    const bridge = bridges.current.get(scope);
+    if (!bridge) throw new Error("Log settings are still loading");
+    const scoped = () => panesRef.current.filter((pane) => pane.workspaceId === scope);
+    let columns = columnCounts[scope] ?? readColumns(scope);
     let highlightRules = sharedHighlightRules;
     switch (action) {
       case "get":
         if (Object.keys(values).length) throw new Error("get does not accept settings");
         break;
+      case "pane-add": {
+        const profile = appliedProfiles[scope];
+        if (!activeWorkspace) throw new Error("Open a device workspace to add a channel");
+        const pane = { ...createPane(), workspaceId: scope, profileId: profile?.id, profileName: profile?.name };
+        const patch = workspacePanePatch(values, pane);
+        flushSync(() => setPanes((previous) => [...previous, { ...pane, ...patch }]));
+        break;
+      }
+      case "pane-copy":
+      case "pane-start":
+      case "pane-stop":
+      case "pane-remove": {
+        const pane = scoped().find((entry) => entry.paneId === values.pane_id);
+        if (!pane) throw new Error(`Unknown pane in workspace: ${values.pane_id}`);
+        if (Object.keys(values).some((key) => key !== "pane_id")) throw new Error("Expected pane_id only");
+        if (action === "pane-start") {
+          if (pane.connecting || pane.stopping) throw new Error("Capture is changing state");
+          if (!pane.connected) {
+            const sid = pane.source === "serial" ? await handleConnect(pane) : await handleStartAdb(pane);
+            if (!sid) throw new Error(panesRef.current.find((entry) => entry.paneId === pane.paneId)?.error || "Could not start capture");
+          }
+          flushSync(() => setPanes((previous) => [...previous]));
+        } else if (action === "pane-stop") {
+          if (pane.connecting || pane.stopping) throw new Error("Capture is changing state");
+          if (pane.sessionId && !(await handleDisconnect(pane))) throw new Error("Could not stop capture");
+          flushSync(() => updatePane(pane.paneId, { resumeConnected: false }));
+        } else if (action === "pane-copy") {
+          const copy = copyPane(pane);
+          flushSync(() => setPanes((previous) => [...previous, copy]));
+        } else {
+          if (!(await handleRemovePane(pane))) throw new Error("Could not remove the pane");
+          flushSync(() => setPanes((previous) => [...previous]));
+        }
+        break;
+      }
+      case "profile-load": {
+        const profiles = await invoke<LogProfile[]>("log_profiles_list");
+        const profile = profiles.find((entry) => entry.id === values.profile_id);
+        if (!profile) throw new Error(`Unknown profile: ${values.profile_id}`);
+        flushSync(() => handleLoadLogProfile(profile, scope));
+        break;
+      }
       case "pane-set": {
         if (typeof values.pane_id !== "string" || !values.pane_id) {
           throw new Error("pane_id must be a nonempty pane ID");
         }
-        const pane = panesRef.current.find((item) => item.paneId === values.pane_id);
+        const pane = scoped().find((item) => item.paneId === values.pane_id);
         if (!pane) throw new Error(`Unknown pane: ${values.pane_id}`);
-        const patch = panePatch(values, pane, BAUD_RATES);
+        const patch = workspacePanePatch(values, pane);
         const apply = (current: SerialPaneState[]) =>
           current.map((item) => item.paneId === pane.paneId ? { ...item, ...patch } : item);
-        localStorage.setItem(LOG_PANES_KEY, serializePaneSettings(apply(panesRef.current)));
+        localStorage.setItem(paneKey, serializePaneSettings(apply(panesRef.current)));
         if (patch.receiveFormat && patch.receiveFormat !== pane.receiveFormat) {
           rememberReceivePosition(pane);
           pendingFormatScroll.current.set(pane.paneId, Symbol());
@@ -932,11 +1098,8 @@ function SerialPageContent({
         break;
       }
       case "layout-set": {
-        const patch = layoutPatch(values, panesRef.current);
-        if (patch.columns !== undefined) {
-          columns = patch.columns;
-          localStorage.setItem(LOG_COLUMNS_KEY, String(columns));
-        }
+        const patch = layoutPatch(values, scoped());
+        if (patch.columns !== undefined) columns = patch.columns;
         const order = patch.order;
         const reorder = (current: SerialPaneState[]) => {
           const byId = new Map(current.map((pane) => [pane.paneId, pane]));
@@ -946,9 +1109,9 @@ function SerialPageContent({
             return pane ? [pane] : [];
           }), ...byId.values()];
         };
-        if (order) localStorage.setItem(LOG_PANES_KEY, serializePaneSettings(reorder(panesRef.current)));
+        if (order) localStorage.setItem(paneKey, serializePaneSettings(reorder(panesRef.current)));
         flushSync(() => {
-          if (patch.columns !== undefined) setColumnCount(columns);
+          if (patch.columns !== undefined) saveColumns(scope, columns);
           if (order) setPanes(reorder);
         });
         break;
@@ -964,15 +1127,21 @@ function SerialPageContent({
         throw new Error(`Unknown log settings action: ${action}`);
     }
     return {
-      panes: panesRef.current.map(cliPaneSettings), columns, bridge: bridge.getSettings(),
+      workspace_id: scope || null, profile_id: appliedProfileRef.current[scope]?.id ?? null,
+      panes: scoped().map(cliPaneSettings), columns, bridge: bridge.getSettings(),
       shared_highlight_rules: configuredHighlightRules(highlightRules),
     };
   };
 
   const adbDeviceForPane = (pane: SerialPaneState) =>
-    adbTarget(pane.adbSerial || selectedAdbSerial, adbDevices);
+    pane.pendingConnection && !pane.adbSerial ? "" : adbTarget(pane.adbSerial || workspaces.find((ws) => ws.id === pane.workspaceId)?.adb_serial
+      || (pane.workspaceId === workspaceId ? selectedAdbSerial : ""), adbDevices);
 
   const handleStartAdb = async (pane: SerialPaneState, serial = adbDeviceForPane(pane)) => {
+    if (activeWorkspace && !adbDeviceAvailable(adbDevices, serial)) {
+      updatePane(pane.paneId, { error: t("logWorkspace.portUnavailable") });
+      return;
+    }
     const command = pane.adbCommand.trim();
     if (!serial || !command || !adbOutput.ready || pane.sessionId) return;
     const sessionId = `adb-log-${pane.paneId}-${Date.now()}`;
@@ -987,10 +1156,11 @@ function SerialPageContent({
       lastAdbStream: undefined,
     });
     try {
-      await invoke("adb_log_open", { sessionId, serial, command });
+      await invoke("adb_log_open", { sessionId, serial, command, origin: paneOrigin(pane) });
       setPanes((prev) => prev.map((current) => current.sessionId === sessionId
         ? { ...current, connected: true, connecting: false, resumeConnected: true }
         : current));
+      return sessionId;
     } catch (err) {
       adbOutput.forget(sessionId);
       setPanes((prev) => endLogSession(prev, sessionId, String(err)));
@@ -1049,7 +1219,7 @@ function SerialPageContent({
   };
 
   const handleConnectAllWorkspace = async () => {
-    for (const { paneId } of panesRef.current) {
+    for (const { paneId } of workspacePanes) {
       const pane = panesRef.current.find((item) => item.paneId === paneId);
       if (pane?.source === "serial" && !pane.connected && !pane.connecting && !pane.stopping && pane.portName) {
         await handleConnect(pane);
@@ -1129,76 +1299,50 @@ function SerialPageContent({
   };
 
   const handleAddPane = () => {
-    const pane = createPane();
+    const profile = appliedProfiles[workspaceId];
+    const pane = { ...createPane(), workspaceId, profileId: profile?.id, profileName: profile?.name };
     newPaneId.current = pane.paneId;
     setEnlargedPaneId(null);
     setPanes((prev) => [...prev, pane]);
   };
 
+  const copyPane = (source: SerialPaneState) => {
+    const settings = Object.fromEntries(PANE_SETTING_KEYS.map((key) => [key, source[key]]));
+    const pane = createPane();
+    return { ...pane, ...settings, paneId: pane.paneId, label: t("logWorkspace.copyName", { name: paneName(source) }),
+      resumeConnected: false, hidden: false };
+  };
   const handleRemovePane = async (pane: SerialPaneState) => {
-    if (pane.connecting || pane.stopping) return;
-    if (pane.connected && pane.sessionId && !(await handleDisconnect(pane))) return;
+    if (pane.connecting || pane.stopping) return false;
+    if (pane.connected && pane.sessionId && !(await handleDisconnect(pane))) return false;
     delete formatScrollPositions.current[pane.paneId];
     pendingFormatScroll.current.delete(pane.paneId);
     setEnlargedPaneId((id) => id === pane.paneId ? null : id);
     setPaneSettings((current) => current?.paneId === pane.paneId ? null : current);
     setPanes((prev) => prev.filter((p) => p.paneId !== pane.paneId));
+    return true;
   };
 
-  // Saved Log Browser helpers
-  const loadLogList = useCallback(async () => {
-    setLoadingLogs(true);
-    try {
-      const entries = await invoke<SerialLogEntry[]>("serial_list_log_files");
-      setLogFiles(Array.isArray(entries) ? entries : []);
-    } catch (err) {
-      onLog(`serial_list_log_files error: ${String(err)}`);
-    } finally {
-      setLoadingLogs(false);
-    }
-  }, [onLog]);
-
-  useEffect(() => {
-    if (subView === "logs") {
-      loadLogList();
-    }
-  }, [subView, loadLogList]);
-
-  const openLogFile = async (entry: SerialLogEntry) => {
-    const revision = ++logReadRevision.current;
-    setSelectedLogFile(entry);
-    setLoadingLogContent(true);
-    try {
-      const text = await invoke<string>("serial_read_log_file", {
-        fileName: entry.file_name,
-        tailLines: 1000,
-        directory: entry.directory,
-      });
-      if (revision === logReadRevision.current) setLogContent(text || "");
-    } catch (err) {
-      if (revision !== logReadRevision.current) return;
-      const msg = String(err);
-      setLogContent(`Failed to read log: ${msg}`);
-      onLog(`serial_read_log_file error: ${msg}`);
-    } finally {
-      if (revision === logReadRevision.current) setLoadingLogContent(false);
-    }
-  };
-
-  const visiblePanes = useMemo(() => panes.filter((p) => !p.hidden), [panes]);
+  const visiblePanes = useMemo(() => workspacePanes.filter((p) => !p.hidden), [workspacePanes]);
   const enlarged = visiblePanes.some((pane) => pane.paneId === enlargedPaneId);
   const displayedPaneCount = enlarged ? 1 : visiblePanes.length;
   const columns = Math.max(1, Math.min(columnCount, displayedPaneCount));
   const compactHeader = columns > 2;
   const iconPadding = compactHeader ? "px-0.5 py-1" : "p-1.5";
-  const hiddenPanes = panes.filter((pane) => pane.hidden);
+  const hiddenPanes = workspacePanes.filter((pane) => pane.hidden);
   const settingsPane = visiblePanes.find((pane) => pane.paneId === paneSettings?.paneId);
   const paneName = (pane: SerialPaneState) =>
-    pane.label?.trim() || t("multiLog.paneName", { number: panes.indexOf(pane) + 1 });
+    pane.label?.trim() || t("multiLog.paneName", { number: panes.filter((entry) => entry.workspaceId === pane.workspaceId).indexOf(pane) + 1 });
+  const paneOrigin = (pane: SerialPaneState): LogOrigin => ({
+    workspace_id: pane.workspaceId || undefined,
+    workspace_name: workspaces.find((ws) => ws.id === pane.workspaceId)?.name,
+    profile_id: pane.profileId, profile_name: pane.profileName,
+    channel_id: pane.paneId, channel: paneName(pane),
+  });
   const logProfileSnapshot = () => {
     const labels = new Set<string>();
     const sources: LogProfileSource[] = [];
-    for (const pane of panes) {
+    for (const pane of workspacePanes) {
       const serial = adbDeviceForPane(pane).trim();
       const command = pane.adbCommand.trim();
       const portName = pane.portName.trim();
@@ -1217,7 +1361,7 @@ function SerialPageContent({
             highlight_rules: configuredHighlightRules(pane.highlightRules), level_colors: pane.levelColors,
           });
     }
-    const bridge = bridgeSettingsRef.current?.getProfileBridge(sources);
+    const bridge = bridges.current.get(workspaceId)?.getProfileBridge(sources);
     return sources.length || bridge ? { sources, bridge } : null;
   };
   const togglePanel = (pane: SerialPaneState, panel: LogPanePanel) => {
@@ -1305,7 +1449,19 @@ function SerialPageContent({
             </button>
           </div>
 
-          {activeWorkspace && activeWorkspace.serial_ports.length > 0 && subView === "live" && (
+          {subView === "live" && runningCount > 0 && (
+            <span className="whitespace-nowrap text-xs text-slate-500">
+              {t("logWorkspace.running", { count: runningCount })}
+            </span>
+          )}
+
+          {subView === "live" && appliedProfiles[workspaceId] && (
+            <span className="min-w-0 max-w-48 truncate text-xs text-slate-500"
+              title={appliedProfiles[workspaceId].name}>
+              {t("logWorkspace.loaded", { name: appliedProfiles[workspaceId].name })}
+            </span>
+          )}
+          {workspacePanes.some((pane) => pane.source === "serial" && pane.portName) && subView === "live" && (
             <button onClick={handleConnectAllWorkspace} className="ui-btn-success px-2.5 py-1">
               {isEn ? "Connect All" : "一键全连"}
             </button>
@@ -1323,22 +1479,14 @@ function SerialPageContent({
               {t("multiLog.refreshSources")}
             </button>
             <button
+              disabled={!activeWorkspace} title={!activeWorkspace ? (isEn ? "Add log channels in a device workspace" : "请在设备工作区新增采集通道") : undefined}
               onClick={handleAddPane}
               className="ui-btn-primary px-2.5 py-1"
             >
               <Plus className="w-3.5 h-3.5" />
-              {t("multiLog.addPane", { total: panes.length })}
+              {t("multiLog.addPane", { total: workspacePanes.length })}
             </button>
           </div>
-        ) : subView === "logs" ? (
-          <button
-            onClick={loadLogList}
-            disabled={loadingLogs}
-            className="ui-btn-secondary"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? "animate-spin" : ""}`} />
-            {isEn ? "Refresh Logs" : "刷新日志列表"}
-          </button>
         ) : null}
       </div>
 
@@ -1348,24 +1496,30 @@ function SerialPageContent({
             <section className="ui-card text-sm">
               <div className="ui-card-header rounded-t-xl">
                 <h2 className="ui-title text-sm">{t("multiLog.profiles.select")}</h2>
-                <LogProfileControls onLoad={handleLoadLogProfile} onLog={onLog} snapshot={logProfileSnapshot} />
+                <LogProfileControls key={workspaceId} workspaceId={workspaceId} appliedId={appliedProfiles[workspaceId]?.id}
+                  onDeleted={(id) => {
+                    setAppliedProfiles((current) => Object.fromEntries(Object.entries(current).filter(([, profile]) => profile.id !== id)));
+                    setPanes((previous) => previous.map((pane) => pane.profileId === id
+                      ? { ...pane, profileId: undefined, profileName: undefined } : pane));
+                  }}
+                  onSaved={(profile) => {
+                    rememberProfile(workspaceId, profile);
+                    setPanes((previous) => previous.map((pane) => pane.workspaceId === workspaceId
+                      ? { ...pane, profileId: profile.id, profileName: profile.name } : pane));
+                  }}
+                  onLoad={handleLoadLogProfile} onLog={onLog} snapshot={logProfileSnapshot} />
               </div>
               <section className="space-y-3 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h3 className="font-medium">{t("multiLog.settingsPage.capture")}</h3>
-                  {activeWorkspace && activeWorkspace.serial_ports.length > 0 && (
-                    <button onClick={handleLoadFromWorkspace} className="ui-btn-secondary px-2.5 py-1">
-                      {isEn ? "Load Workspace Ports" : "载入工作区串口"}
-                    </button>
-                  )}
+
                 </div>
                 <label className="flex flex-wrap items-center justify-between gap-3 text-xs">
                   {t("multiLog.columnCount")}
                   <select
                     value={columnCount}
                     onChange={(event) => {
-                      setColumnCount(Number(event.target.value));
-                      localStorage.setItem(LOG_COLUMNS_KEY, event.target.value);
+                      saveColumns(workspaceId, Number(event.target.value));
                     }}
                     className="ui-select min-w-20"
                   >
@@ -1395,7 +1549,7 @@ function SerialPageContent({
           {visiblePanes.length === 0 ? (
             <div className="ui-card flex-1 flex flex-col items-center justify-center p-8 text-slate-500 dark:text-slate-400">
               <p className="text-sm">
-                {t(panes.length ? "multiLog.allHidden" : "multiLog.noPanes")}
+                {t(workspacePanes.length ? "multiLog.allHidden" : "multiLog.noPanes")}
               </p>
             </div>
           ) : (
@@ -1534,7 +1688,11 @@ function SerialPageContent({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleRemovePane(pane)}
+                        onClick={async () => {
+                          if (!pane.connected || await confirm(t("logWorkspace.removeActive", { name: paneName(pane) }))) {
+                            void handleRemovePane(pane);
+                          }
+                        }}
                         disabled={pane.connecting || pane.stopping}
                         title={closeLabel}
                         aria-label={closeLabel}
@@ -1747,119 +1905,7 @@ function SerialPageContent({
           )}
         </div>
       ) : subView === "logs" ? (
-        /* Saved Log Browser */
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,min(35%,13rem))_minmax(0,1fr)] gap-2">
-          <div className="ui-card flex min-h-0 flex-col overflow-hidden">
-            <div className="ui-card-header">
-              <span className="ui-title">
-                {isEn ? `Saved Log Files (${logFiles.length})` : `历史日志文件 (${logFiles.length})`}
-              </span>
-            </div>
-            <div className="flex-1 overflow-auto divide-y divide-slate-100 dark:divide-slate-800">
-              {logFiles.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-400">
-                  {loadingLogs
-                    ? isEn
-                      ? "Loading..."
-                      : "加载中..."
-                    : t("multiLog.noSavedLogs")}
-                </div>
-              ) : (
-                logFiles.map((entry) => {
-                  const active = selectedLogFile?.path === entry.path;
-                  return (
-                    <button
-                      key={entry.path}
-                      title={entry.path}
-                      onClick={() => openLogFile(entry)}
-                      className={`flex w-full items-start gap-1.5 px-2.5 py-1.5 text-left transition ${
-                        active
-                          ? "bg-blue-500/10 text-blue-600 dark:text-blue-400"
-                          : "hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-200"
-                      }`}
-                    >
-                      <FileText className="w-4 h-4 mt-0.5 shrink-0 opacity-70" />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-mono truncate">{entry.file_name}</div>
-                        <div className="mt-0.5 flex flex-wrap justify-between gap-x-2 font-mono text-[11px] tabular-nums text-slate-400">
-                          <span>{formatBytes(entry.size_bytes)}</span>
-                          <span>{formatUnixSecs(entry.modified_secs)}</span>
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
-
-          <div className="ui-card flex min-h-0 min-w-0 flex-col overflow-hidden">
-            <div className="ui-card-header">
-              <div title={selectedLogFile?.path} className="min-w-0 max-w-full flex-1 basis-32 truncate font-mono text-xs text-slate-700 dark:text-slate-200">
-                {selectedLogFile
-                  ? `${selectedLogFile.file_name} (${isEn ? "last 1000 lines" : "末尾 1000 行"})`
-                  : isEn
-                  ? "Select a log file on the left"
-                  : "请在左侧选择一个日志文件"}
-              </div>
-              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-                <div className="relative min-w-0 flex-1">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={logSearch}
-                    onChange={(e) => setLogSearch(e.target.value)}
-                    placeholder={isEn ? "Filter lines..." : "过滤关键字..."}
-                    className="ui-input w-40 max-w-full pl-7"
-                  />
-                </div>
-                <button
-                  onClick={() => setLogShowTimestamps((v) => !v)}
-                  className={`p-1.5 rounded-md border text-xs transition ${
-                    logShowTimestamps
-                      ? "bg-blue-500/15 border-blue-500/40 text-blue-600 dark:text-blue-400"
-                      : "border-slate-200 dark:border-slate-700 text-slate-400"
-                  }`}
-                  title={isEn ? "Highlight timestamps" : "时间戳高亮"}
-                >
-                  <Clock className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={() => setLogAnsi((v) => !v)}
-                  className={`p-1.5 rounded-md border text-xs transition ${
-                    logAnsi
-                      ? "bg-purple-500/15 border-purple-500/40 text-purple-600 dark:text-purple-400"
-                      : "border-slate-200 dark:border-slate-700 text-slate-400"
-                  }`}
-                  title={isEn ? "ANSI Color" : "ANSI 彩色"}
-                >
-                  <Palette className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-auto p-4 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100">
-              {loadingLogContent ? (
-                <div className="text-xs text-slate-400 font-mono">
-                  {isEn ? "Loading log..." : "正在读取日志..."}
-                </div>
-              ) : selectedLogFile ? (
-                <AnsiText
-                  text={logContent}
-                  showTimestamps={logShowTimestamps}
-                  ansiEnabled={logAnsi}
-                  searchQuery={logSearch}
-                  filterOnly={Boolean(logSearch.trim())}
-                  levelFormat="serial"
-                />
-              ) : (
-                <div className="text-xs text-slate-400 font-mono">
-                  {isEn ? "No file selected." : "未选择日志文件。"}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <LogHistoryPage workspace={activeWorkspace ?? null} />
       ) : null}
       {subView === "live" && paneSettings && settingsPane && (
         <PaneSettingsPopover
@@ -1871,21 +1917,29 @@ function SerialPageContent({
           onClose={closePaneSettings}
           actions={(
             <>
+              <button type="button" onClick={() => {
+                const copy = copyPane(settingsPane);
+                setPanes((previous) => [...previous, copy]);
+                setPaneSettings(null);
+              }} className="ui-btn-secondary px-2.5 py-1">
+                <Copy className="h-3.5 w-3.5" />{t("logWorkspace.copy")}
+              </button>
               <button type="button" onClick={() => handleExportLog(settingsPane)} className="ui-btn-secondary px-2.5 py-1">
                 <Download className="h-3.5 w-3.5" />
                 {t("log.export")}
               </button>
               <button type="button" onClick={() => clearPane(settingsPane)} className="ui-btn-secondary px-2.5 py-1">
                 <Trash2 className="h-3.5 w-3.5" />
-                {t("log.clear")}
+                {t("logWorkspace.clearDisplay")}
               </button>
             </>
           )}
         >
           <SerialPaneSettings
             pane={settingsPane}
-            paneNumber={panes.indexOf(settingsPane) + 1}
+            paneNumber={workspacePanes.indexOf(settingsPane) + 1}
             ports={ports}
+            workspace={activeWorkspace}
             adbDevices={adbDevices}
             adbSerial={adbDeviceForPane(settingsPane)}
             onChange={(patch) => {
@@ -1895,37 +1949,53 @@ function SerialPageContent({
               }
               const changedPort = (patch.portName !== undefined && patch.portName !== settingsPane.portName) ||
                 (patch.source !== undefined && patch.source !== settingsPane.source);
-              updatePane(settingsPane.paneId, changedPort ? { ...patch, serialBinding: undefined } : patch);
+              const slot = patch.portName ? boundSlot(patch.portName) : undefined;
+              updatePane(settingsPane.paneId, changedPort ? {
+                ...patch, serialBinding: slot?.binding,
+                ...(slot && { baudRate: slot.baud_rate, coding: slot.line_coding ?? defaultCoding(), customBaud: !BAUD_RATES.includes(slot.baud_rate) }),
+              } : patch);
             }}
             onToggleSignal={(kind) => void handleToggleSignal(settingsPane, kind)}
           />
         </PaneSettingsPopover>
       )}
-      <div className={subView === "bridge" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-        <SerialBridgePanel
-          visible={subView === "bridge"}
-          settingsRef={bridgeSettingsRef}
-          connectionsRestored={sessionsLoaded}
-          settingsHost={bridgeSettingsHost}
-          onShowSettings={openBridgeSettings}
-          onBridgeError={refreshExistingSessions}
-          onLog={onLog}
-          ports={panes.flatMap((pane) =>
-            pane.source === "serial" && pane.connected && !pane.stopping && pane.sessionId
-              ? [{
-                  sessionId: pane.sessionId,
-                  portName: pane.connectedPortName || pane.portName,
-                  restorePortName: pane.connectedPortName && pane.connectedPortName !== pane.portName
-                    ? pane.portName : undefined,
-                  baudRate: pane.baudRate,
-                  lineCoding: pane.coding,
-                  label: paneName(pane),
-                  charset: pane.charset,
-                }]
-              : []
-          )}
-        />
-      </div>
+      {[activeWorkspace].map((workspace) => {
+        const scope = workspace?.id || "";
+        const current = scope === workspaceId;
+        const applied = appliedProfiles[scope];
+        return <div key={scope} className={current && subView === "bridge" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <SerialBridgePanel
+            origin={{ workspace_id: workspace?.id || undefined, workspace_name: workspace?.name,
+              profile_id: applied?.id, profile_name: applied?.name, channel: t("multiLog.bridge.tab") }}
+            visible={current && subView === "bridge"}
+            settingsRef={(handle) => { if (handle) bridges.current.set(scope, handle); else bridges.current.delete(scope); }}
+            connectEndpoint={async (id) => {
+              const pane = panesRef.current.find((entry) => entry.paneId === id && entry.workspaceId === scope);
+              if (!pane || pane.stopping || pane.connecting) throw new Error(t("logWorkspace.portUnavailable"));
+              if (pane.connected && pane.sessionId) return pane.sessionId;
+              const sid = await handleConnect(pane);
+              if (!sid) throw new Error(t("logWorkspace.openFailed", { name: paneName(pane) }));
+              return sid;
+            }}
+            connectionsRestored={sessionsLoaded}
+            settingsHost={current ? bridgeSettingsHost : null}
+            onShowSettings={openBridgeSettings}
+            onBridgeError={refreshExistingSessions}
+            onLog={onLog}
+            ports={panes.flatMap((pane) =>
+              pane.workspaceId === scope && pane.source === "serial" && !pane.stopping && (pane.portName || pane.connectedPortName)
+                ? [{
+                    paneId: pane.paneId, sessionId: pane.sessionId && pane.connected ? pane.sessionId : undefined,
+                    portName: pane.connectedPortName || pane.portName,
+                    restorePortName: pane.connectedPortName && pane.connectedPortName !== pane.portName
+                      ? pane.portName : undefined,
+                    baudRate: pane.baudRate, lineCoding: pane.coding, label: paneName(pane), charset: pane.charset,
+                  }]
+                : []
+            )}
+          />
+        </div>;
+      })}
     </div>
   );
 }

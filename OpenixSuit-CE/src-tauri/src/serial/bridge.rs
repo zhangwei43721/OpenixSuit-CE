@@ -1,9 +1,11 @@
+use crate::log_history::{LogOrigin, Record};
 use super::{same_port, serial_write_interrupted, SerialSessionHandle};
 use crate::log_capture::{CaptureWriter, LogCapturePolicy};
 use crate::state::{epoch_ms, format_compact_utc, AppState};
 use base64::engine::general_purpose::STANDARD as B64_ENGINE;
 use base64::Engine as _;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +16,7 @@ static BRIDGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Serialize)]
 pub struct SerialBridgeInfo {
+    pub(crate) origin: LogOrigin,
     id: String,
     first_session_id: String,
     second_session_id: String,
@@ -147,9 +150,10 @@ impl SerialBridge {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct SerialBridgeState(Arc<Mutex<Option<Arc<SerialBridge>>>>);
+pub(crate) struct SerialBridgeState(Arc<Mutex<HashMap<Option<String>, Arc<SerialBridge>>>>);
 
 impl SerialBridgeState {
+    #[cfg(test)]
     fn start(
         &self,
         first: Arc<SerialSessionHandle>,
@@ -157,8 +161,19 @@ impl SerialBridgeState {
         log_dir: &Path,
         log_policy: LogCapturePolicy,
     ) -> Result<SerialBridgeInfo, String> {
+        self.start_with_origin(first, second, log_dir, log_policy, None)
+    }
+
+    fn start_with_origin(
+        &self,
+        first: Arc<SerialSessionHandle>,
+        second: Arc<SerialSessionHandle>,
+        log_dir: &Path,
+        log_policy: LogCapturePolicy,
+        origin: Option<LogOrigin>,
+    ) -> Result<SerialBridgeInfo, String> {
         let mut current = self.0.lock().map_err(|err| err.to_string())?;
-        if current.is_some() {
+        if current.contains_key(&first.origin.workspace_id) {
             return Err("A serial bridge is already running".into());
         }
         if same_port(&first.port_name, &second.port_name) {
@@ -178,9 +193,23 @@ impl SerialBridgeState {
             now % 1000
         );
         let log_path = log_dir.join(format!("bridge_{id}.log"));
-        let log = CaptureWriter::new(log_policy, log_path.clone())?
+        let detail = format!("{} ↔ {}", first.port_name, second.port_name);
+        if first.origin.workspace_id != second.origin.workspace_id {
+            return Err("Bridge endpoints belong to different workspaces".into());
+        }
+        let managed = origin.is_some();
+        let mut origin = origin.unwrap_or_else(|| first.origin.clone());
+        if origin.workspace_id != first.origin.workspace_id {
+            return Err("Bridge endpoints belong to another workspace".into());
+        }
+        if origin.channel.as_deref().unwrap_or_default().is_empty() {
+            origin.channel = Some(detail.clone());
+        }
+        let record = managed.then(|| Record::new(origin.clone(), "bridge", detail));
+        let log = CaptureWriter::build(log_policy, log_path.clone(), record)?
             .with_header(format!("{} <-> {}", first.port_name, second.port_name));
         let info = SerialBridgeInfo {
+            origin,
             id,
             first_session_id: first.id.clone(),
             second_session_id: second.id.clone(),
@@ -188,7 +217,7 @@ impl SerialBridgeState {
             second_port: second.port_name.clone(),
             log_path: log_path.to_string_lossy().into_owned(),
         };
-        *current = Some(Arc::new(SerialBridge {
+        current.insert(info.origin.workspace_id.clone(), Arc::new(SerialBridge {
             info: info.clone(),
             first,
             second,
@@ -198,16 +227,17 @@ impl SerialBridgeState {
         Ok(info)
     }
 
-    pub(super) fn current(&self) -> Result<Option<Arc<SerialBridge>>, String> {
-        Ok(self.0.lock().map_err(|err| err.to_string())?.clone())
+    pub(super) fn current(&self, workspace_id: &Option<String>) -> Result<Option<Arc<SerialBridge>>, String> {
+        Ok(self.0.lock().map_err(|err| err.to_string())?.get(workspace_id).cloned())
     }
 
     fn finish_if(
         &self,
+        workspace_id: &Option<String>,
         matches: impl FnOnce(&Arc<SerialBridge>) -> bool,
         failure: Option<BridgeFailure>,
     ) -> Result<Option<SerialBridgeEnded>, String> {
-        let Some(bridge) = self.current()?.filter(matches) else {
+        let Some(bridge) = self.current(workspace_id)?.filter(matches) else {
             return Ok(None);
         };
         // 等在途转发收尾，再归还当前桥接位置。旧读取线程随后会看到停用标志。
@@ -218,7 +248,7 @@ impl SerialBridgeState {
         let mut current = self.0.lock().map_err(|err| err.to_string())?;
         *active = false;
         let id = bridge.info.id.clone();
-        *current = None;
+        current.remove(workspace_id);
         let (error, interrupted) = match failure {
             Some(BridgeFailure::Transport(error)) => (Some(error), true),
             Some(BridgeFailure::Operation(error)) => (Some(error), false),
@@ -255,7 +285,7 @@ impl SerialBridgeState {
     ) -> Result<Option<SerialBridgeEnded>, String> {
         match bridge.write_transfer(source, timestamp, bytes, notify) {
             Ok(()) => Ok(None),
-            Err(err) => self.finish_if(|current| Arc::ptr_eq(current, bridge), Some(err)),
+            Err(err) => self.finish_if(&bridge.info.origin.workspace_id, |current| Arc::ptr_eq(current, bridge), Some(err)),
         }
     }
 
@@ -274,6 +304,7 @@ impl SerialBridgeState {
         interrupted: bool,
     ) -> Result<Option<SerialBridgeEnded>, String> {
         self.finish_if(
+            &session.origin.workspace_id,
             |bridge| bridge.target(session).is_some(),
             interrupted.then(|| {
                 BridgeFailure::Transport(format!(
@@ -297,6 +328,7 @@ pub async fn serial_bridge_start(
     app: AppHandle,
     first_session_id: String,
     second_session_id: String,
+    origin: Option<LogOrigin>,
 ) -> Result<SerialBridgeInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -304,7 +336,7 @@ pub async fn serial_bridge_start(
             .serial_bridge_operation
             .lock()
             .map_err(|_| "Serial bridge operation lock poisoned".to_string())?;
-        start_serial_bridge(&app, &state, &first_session_id, &second_session_id)
+        start_serial_bridge(&app, &state, &first_session_id, &second_session_id, origin)
     })
     .await
     .map_err(|err| err.to_string())?
@@ -315,6 +347,7 @@ pub(crate) fn start_serial_bridge(
     state: &AppState,
     first_session_id: &str,
     second_session_id: &str,
+    origin: Option<LogOrigin>,
 ) -> Result<SerialBridgeInfo, String> {
     let sessions = state
         .serial_sessions
@@ -326,11 +359,21 @@ pub(crate) fn start_serial_bridge(
             .cloned()
             .ok_or_else(|| format!("Serial session '{id}' not found"))
     };
-    let info = state.serial_bridge.start(
-        lookup(first_session_id)?,
+    let first = lookup(first_session_id)?;
+    let origin = origin
+        .unwrap_or_else(|| LogOrigin {
+            channel: None,
+            channel_id: None,
+            ..first.origin.clone()
+        })
+        .resolve("")?;
+    let policy = state.log_capture.for_workspace(origin.workspace_id.as_deref())?;
+    let info = state.serial_bridge.start_with_origin(
+        first,
         lookup(second_session_id)?,
-        &state.log_capture.logs_directory()?,
-        state.log_capture.clone(),
+        &policy.logs_directory()?,
+        policy,
+        Some(origin),
     )?;
     let _ = app.emit("serial-bridge-changed", Some(&info));
     Ok(info)
@@ -339,24 +382,27 @@ pub(crate) fn start_serial_bridge(
 #[tauri::command]
 pub fn serial_bridge_status(
     state: State<'_, AppState>,
+    workspace_id: Option<String>,
 ) -> Result<Option<SerialBridgeInfo>, String> {
-    Ok(state
-        .serial_bridge
-        .current()?
-        .map(|bridge| bridge.info.clone()))
+    let policy = state.log_capture.for_workspace(workspace_id.as_deref())?;
+    Ok(state.serial_bridge.current(&workspace_id)?.map(|bridge| {
+        let mut info = bridge.info.clone();
+        info.log_path = policy.current_path(&info.log_path);
+        info
+    }))
 }
 
 #[tauri::command]
-pub async fn serial_bridge_stop(app: AppHandle) -> Result<(), String> {
+pub async fn serial_bridge_stop(app: AppHandle, workspace_id: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _operation = state
             .serial_bridge_operation
             .lock()
             .map_err(|_| "Serial bridge operation lock poisoned".to_string())?;
-        let ended = state.serial_bridge.finish_if(|_| true, None)?;
+        let ended = state.serial_bridge.finish_if(&workspace_id, |_| true, None)?;
         if ended.is_none() {
-            let _ = app.emit("serial-bridge-stopped", ());
+            let _ = app.emit("serial-bridge-stopped", workspace_id);
         }
         emit_ended(&app, Ok(ended));
         Ok(())
@@ -408,6 +454,7 @@ mod tests {
         let reader = port.try_clone_native().unwrap();
         let port_name = port.name().unwrap();
         let session = Arc::new(SerialSessionHandle {
+            origin: LogOrigin::default(),
             label: None,
             id: id.to_string(),
             port_name,
@@ -424,6 +471,27 @@ mod tests {
             worker: Mutex::new(None),
         });
         (session, reader, peer)
+    }
+
+    #[test]
+    fn two_workspaces_keep_independent_bridges_when_one_endpoint_closes() {
+        let state = SerialBridgeState::default();
+        let dir = TestDirectory::new();
+        let make = |id: &str, scope: &str| {
+            let (mut session, reader, peer) = serial_endpoint(id);
+            Arc::get_mut(&mut session).unwrap().origin.workspace_id = Some(scope.into());
+            (session, reader, peer)
+        };
+        let (a1, _, _a1) = make("a1", "A");
+        let (a2, _, _a2) = make("a2", "A");
+        let (b1, _, _b1) = make("b1", "B");
+        let (b2, _, _b2) = make("b2", "B");
+        let first = state.start(a1.clone(), a2, &dir.0, capture_policy()).unwrap();
+        let second = state.start(b1, b2, &dir.0, capture_policy()).unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(state.finish_for_session(&a1, true).unwrap().unwrap().id, first.id);
+        assert!(state.current(&Some("A".into())).unwrap().is_none());
+        assert_eq!(state.current(&Some("B".into())).unwrap().unwrap().info.id, second.id);
     }
 
     #[test]
@@ -466,7 +534,7 @@ mod tests {
                 capture_policy(),
             )
             .unwrap();
-        let active = bridge.current().unwrap().unwrap();
+        let active = bridge.current(&None).unwrap().unwrap();
         let first_bytes = [0x00, 0xff, b'A', b'\n'];
         let second_bytes = "设备B\r\n".as_bytes();
 
@@ -535,7 +603,7 @@ mod tests {
                 capture_policy(),
             )
             .unwrap();
-        let active = bridge.current().unwrap().unwrap();
+        let active = bridge.current(&None).unwrap().unwrap();
         assert_eq!(active.info.id, info.id);
         assert!(bridge
             .start(
@@ -571,7 +639,7 @@ mod tests {
         assert_eq!(ended.id, restarted.id);
         assert!(ended.interrupted);
         assert!(ended.error.unwrap().contains(&second.port_name));
-        assert!(bridge.current().unwrap().is_none());
+        assert!(bridge.current(&None).unwrap().is_none());
         assert!(bridge.finish_for_session(&second, true).unwrap().is_none());
         assert!(first.connected.load(Ordering::Relaxed));
         assert!(bridge
@@ -589,7 +657,7 @@ mod tests {
         let info = bridge
             .start(first.clone(), second, &directory.0, capture_policy())
             .unwrap();
-        let active = bridge.current().unwrap().unwrap();
+        let active = bridge.current(&None).unwrap().unwrap();
         drop(second_peer);
         let ended = bridge
             .transfer(&active, &first, "time", b"out", |_| {
@@ -601,7 +669,7 @@ mod tests {
         assert!(ended.interrupted);
         let error = ended.error.unwrap();
         assert!(error.contains(&format!("{} -> {}", info.first_port, info.second_port)));
-        assert!(bridge.current().unwrap().is_none());
+        assert!(bridge.current(&None).unwrap().is_none());
     }
 
     #[test]
@@ -623,7 +691,7 @@ mod tests {
         let info = bridge
             .start(first.clone(), second, &directory.0, capture_policy())
             .unwrap();
-        let active = bridge.current().unwrap().unwrap();
+        let active = bridge.current(&None).unwrap().unwrap();
         let ended = bridge
             .transfer(&active, &first, "time", &[b'x'; 128 * 1024], |_| {
                 panic!("partial write reported success")
@@ -633,7 +701,7 @@ mod tests {
         assert_eq!(ended.id, info.id);
         assert!(!ended.interrupted);
         assert!(ended.error.is_some());
-        assert!(bridge.current().unwrap().is_none());
+        assert!(bridge.current(&None).unwrap().is_none());
     }
 
     #[test]
@@ -652,7 +720,7 @@ mod tests {
         let info = bridge
             .start(first.clone(), second.clone(), &directory.0, policy)
             .unwrap();
-        let active = bridge.current().unwrap().unwrap();
+        let active = bridge.current(&None).unwrap().unwrap();
         let records = [
             (true, "1", b"before".as_slice()),
             (true, "2", b"MATCH".as_slice()),
@@ -672,7 +740,7 @@ mod tests {
             peer.read_exact(&mut received).unwrap();
             assert_eq!(received, data);
         }
-        bridge.finish_if(|_| true, None).unwrap();
+        bridge.finish_if(&None, |_| true, None).unwrap();
         drop(active);
         assert!(!Path::new(&info.log_path).exists());
         let entries: Vec<_> = std::fs::read_dir(&directory.0).unwrap().collect();
@@ -703,7 +771,7 @@ mod tests {
         let info = bridge
             .start(first.clone(), second, &directory.0, capture_policy())
             .unwrap();
-        let active = bridge.current().unwrap().unwrap();
+        let active = bridge.current(&None).unwrap().unwrap();
         *active.log.lock().unwrap() =
             CaptureWriter::new(capture_policy(), PathBuf::from("/dev/full")).unwrap();
         let mut reported = false;
@@ -718,6 +786,6 @@ mod tests {
         let mut bytes = [0; 3];
         second_peer.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"out");
-        assert!(bridge.current().unwrap().is_none());
+        assert!(bridge.current(&None).unwrap().is_none());
     }
 }

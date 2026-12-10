@@ -70,6 +70,7 @@ export interface InstalledPlugin {
 }
 
 export interface PluginRun {
+  workspace_id?: string;
   id: string;
   plugin_id: string;
   action: string;
@@ -89,6 +90,7 @@ export interface PluginRun {
 }
 
 export interface PluginProviderSession {
+  workspace_id?: string;
   id: string;
   plugin_id: string;
   provider: string;

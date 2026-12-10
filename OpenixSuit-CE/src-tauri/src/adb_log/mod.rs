@@ -1,3 +1,4 @@
+use crate::log_history::{LogOrigin, Record};
 use crate::adb::resolve_device;
 use crate::log_capture::CaptureWriter;
 use crate::log_sessions::{notify_session, LogSession, LogSessionChangeKind, LogSessionSource};
@@ -27,7 +28,8 @@ enum StopReason {
 
 #[derive(Clone)]
 pub struct AdbLogHandle {
-    session: LogSession,
+    pub(crate) session: LogSession,
+    pub(crate) last_rx: Arc<AtomicU64>,
     recent: Arc<Mutex<VecDeque<String>>>,
     stop: watch::Sender<Option<StopReason>>,
     done: watch::Receiver<Option<Result<(), String>>>,
@@ -128,8 +130,18 @@ pub async fn adb_log_open(
     session_id: String,
     serial: String,
     command: String,
+    origin: Option<LogOrigin>,
 ) -> Result<AdbLogSession, String> {
-    let session = open_adb_log_session(&app, &state, session_id, serial, command, None, None)?;
+    let session = open_adb_log_session(
+        &app,
+        &state,
+        session_id,
+        serial,
+        command,
+        None,
+        None,
+        origin.unwrap_or_default(),
+    )?;
     Ok(AdbLogSession {
         id: session.id,
         log_path: session.log_path,
@@ -144,6 +156,7 @@ pub(crate) fn open_adb_log_session(
     command: String,
     label: Option<String>,
     display_options: Option<crate::log_sessions::LogDisplayOptions>,
+    origin: LogOrigin,
 ) -> Result<LogSession, String> {
     let id = session_id.trim().to_string();
     if id.is_empty() {
@@ -154,7 +167,11 @@ pub(crate) fn open_adb_log_session(
         return Err("Select an ADB device to collect logs".to_string());
     }
     let command = device_command(&command)?;
-    let device = resolve_device(serial)?;
+    let origin = origin.resolve(label.as_deref().unwrap_or(&command))?;
+    let target = if let Some(workspace) = crate::monitor::workspaces::configured_workspace(origin.workspace_id.as_deref())? {
+        crate::ipc_server::workspace::adb_target(&workspace, serial)?
+    } else { serial.to_owned() };
+    let device = resolve_device(&target)?;
     if !device.is_online() {
         return Err(format!("ADB device '{}' is {}", device.target(), device.state));
     }
@@ -171,7 +188,7 @@ pub(crate) fn open_adb_log_session(
                 serial: active_serial, command: active_command
             } if active_serial == serial && active_command == &command)
     }) {
-        if label.is_some() {
+        if label.is_some() && origin.workspace_id == handle.session.origin.workspace_id {
             return Ok(handle.session.clone());
         }
         return Err(format!(
@@ -190,20 +207,35 @@ pub(crate) fn open_adb_log_session(
         LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
     let serial = serial.to_owned();
-    let path = state.log_capture.logs_directory()?.join(name);
+    let policy = state.log_capture.for_workspace(origin.workspace_id.as_deref())?;
+    let path = policy.logs_directory()?.join(name);
     let log_path = path.to_string_lossy().into_owned();
-    let writer = CaptureWriter::new(state.log_capture.clone(), path)?;
+    let writer = CaptureWriter::managed(
+        policy,
+        path,
+        Record::new(origin.clone(), "adb", format!("{serial}: {command}")),
+    )?;
     let child = adb_log_command(device.command(), &command)
         .spawn()
         .map_err(|error| format!("Failed to start adb: {error}"))?;
     let (stop, stopped) = watch::channel(None);
     let (finished, done) = watch::channel(None);
-    let session = LogSession::adb(id.clone(), log_path, label, serial.clone(), command, display_options);
+    let session = LogSession::adb(
+        id.clone(),
+        log_path,
+        label,
+        serial.clone(),
+        command,
+        display_options,
+        origin,
+    );
+    let last_rx = Arc::new(AtomicU64::new(now_ms));
     let recent = Arc::new(Mutex::new(VecDeque::with_capacity(200)));
     active.insert(
         id.clone(),
         AdbLogHandle {
             session: session.clone(),
+            last_rx: last_rx.clone(),
             recent: recent.clone(),
             stop,
             done,
@@ -218,6 +250,7 @@ pub(crate) fn open_adb_log_session(
     tauri::async_runtime::spawn(async move {
         let mut stop_reason = stopped.clone();
         let result = collect(child, writer, stopped, |stream, timestamp, bytes| {
+            last_rx.store(epoch_ms(), Ordering::Relaxed);
             if let Ok(mut tail) = recent.lock() {
                 for line in bytes.split_inclusive(|&byte| byte == b'\n') {
                     if tail.len() == 200 {
@@ -230,6 +263,11 @@ pub(crate) fn open_adb_log_session(
                         Stream::Stderr => format!("[stderr] {value}"),
                     });
                 }
+            }
+            for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+                crate::triggers::on_serial_line(&app, &worker_session.id, &serial,
+                    String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']),
+                    worker_session.origin.workspace_id.as_deref());
             }
             let _ = app.emit(
                 "adb-log-data",

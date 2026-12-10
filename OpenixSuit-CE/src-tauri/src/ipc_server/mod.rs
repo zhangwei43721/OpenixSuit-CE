@@ -1,3 +1,4 @@
+pub(crate) mod workspace;
 use crate::adb;
 use crate::efex;
 use crate::efex::partition_read;
@@ -127,6 +128,7 @@ fn default_raw_storage() -> String {
 
 #[derive(Deserialize)]
 struct EfelReadReq {
+    device_id: Option<String>,
     address: u32,
     #[serde(default = "default_efel_len")]
     length: usize,
@@ -138,12 +140,14 @@ fn default_efel_len() -> usize {
 
 #[derive(Deserialize)]
 struct EfelWriteReq {
+    device_id: Option<String>,
     address: u32,
     data: Vec<u8>,
 }
 
 #[derive(Deserialize)]
 struct EfelExecReq {
+    device_id: Option<String>,
     address: u32,
 }
 
@@ -156,6 +160,7 @@ struct PluginRequest {
 
 #[derive(Deserialize)]
 struct SerialOpenReq {
+    origin: Option<crate::log_history::LogOrigin>,
     port_name: String,
     #[serde(default)]
     session_id: String,
@@ -170,12 +175,14 @@ struct SessionIdReq {
 
 #[derive(Deserialize)]
 struct LogStartReq {
+    origin: Option<crate::log_history::LogOrigin>,
     profile_id: String,
     source: String,
 }
 
 #[derive(Deserialize)]
 struct BridgeStartReq {
+    origin: Option<crate::log_history::LogOrigin>,
     profile_id: String,
 }
 
@@ -479,6 +486,37 @@ fn log_storage_response(
 }
 
 async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
+    let explicit_scope = req.query.get("workspace").cloned().or_else(|| workspace::legacy_scope(&req));
+    let id = match explicit_scope {
+        Some(id) => id,
+        None if workspace::needs_device_scope(&req) => {
+            if app.webview_windows().keys().any(|label| label.starts_with("workspace-")) {
+                return (400, json!({"ok":false, "error":"Specify --workspace ID when a named workspace is open"}));
+            }
+            String::new()
+        }
+        None => return dispatch_target(app, req, None).await,
+    };
+    let handle = app.clone();
+    let scoped = run_blocking(move || {
+        let ws = monitor::workspaces::configured_workspace(Some(&id))?;
+        let Some(ws) = ws else { return Ok((req, None)); };
+        let mut req = req;
+        workspace::prepare(&handle, &mut req, &ws)?;
+        Ok((req, Some(ws)))
+    }).await;
+    match scoped {
+        Ok((req, Some(ws))) => {
+            let (code, mut reply) = dispatch_target(app, req, Some(ws.clone())).await;
+            reply["workspace_id"] = json!(ws.id);
+            (code, reply)
+        }
+        Ok((req, None)) => dispatch_target(app, req, None).await,
+        Err((code, error)) => (code, json!({"ok":false, "error":error})),
+    }
+}
+
+async fn dispatch_target(app: &AppHandle, req: HttpRequest, workspace: Option<monitor::DeviceWorkspace>) -> (u16, Value) {
     let state = app.state::<AppState>();
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -492,8 +530,12 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
             let busy = state.current_busy();
 
             let res = run_blocking(move || {
-                let fel_devices = efex::scan_devices_with_backend(&backend);
-                let adb_devices = adb::adb_list_devices().unwrap_or_default();
+                let mut fel_devices = efex::scan_devices_with_backend(&backend);
+                let all_adb = adb::adb_list_devices().unwrap_or_default();
+                if let Some(ws) = &workspace {
+                    fel_devices = workspace::bound_fel(ws, &fel_devices);
+                }
+                let adb_devices: Vec<_> = all_adb.iter().filter(|device| workspace.as_ref().is_none_or(|ws| workspace::has_adb(ws, &all_adb, device))).collect();
                 Ok(json!({
                     "ok": true,
                     "fel_devices": fel_devices,
@@ -787,7 +829,9 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
             if body.confirm_plan.as_deref().is_none_or(str::is_empty) {
                 return (400, json!({ "ok": false, "error": "Run flash --dry-run and pass the plan ID using --confirm-plan" }));
             }
-            match standard_flash::run(app, &state, "ai", body).await {
+            let owner = req.query.get("workspace").map(|id| crate::workspace_window::label(id))
+                .unwrap_or_else(|| "main".into());
+            match standard_flash::run(app, &state, &owner, "ai", body).await {
                 Ok(result) => (200, json!({ "ok": result.ok(), "flash": result.flash, "boot": result.boot })),
                 Err(e) => {
                     let (code, error) = map_op_error(e);
@@ -801,9 +845,12 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 Ok(v) => v,
                 Err((c, e)) => return (c, json!({ "ok": false, "error": e })),
             };
+            let owner = req.query.get("workspace").map(|id| crate::workspace_window::label(id))
+                .unwrap_or_else(|| "main".into());
             match efex::run_raw_flash_image(
                 app,
                 &state,
+                &owner,
                 "ai",
                 body.boot_firmware,
                 body.raw_image,
@@ -831,7 +878,9 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 Ok(value) => value,
                 Err((code, error)) => return (code, json!({ "ok": false, "error": error })),
             };
-            match partition_read::list(app, &state, target).await {
+            let owner = req.query.get("workspace").map(|id| crate::workspace_window::label(id))
+                .unwrap_or_else(|| "main".into());
+            match partition_read::list(app, &state, &owner, target).await {
                 Ok(table) => (200, json!({ "ok": true, "table": table })),
                 Err(error) => {
                     let (code, error) = map_op_error(error);
@@ -845,7 +894,9 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 Ok(value) => value,
                 Err((code, error)) => return (code, json!({ "ok": false, "error": error })),
             };
-            match partition_read::export(app, &state, request).await {
+            let owner = req.query.get("workspace").map(|id| crate::workspace_window::label(id))
+                .unwrap_or_else(|| "main".into());
+            match partition_read::export(app, &state, &owner, request).await {
                 Ok(result) => (200, json!({ "ok": result.error.is_none(), "result": result })),
                 Err(error) => {
                     let (code, error) = map_op_error(error);
@@ -855,7 +906,9 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("POST", "/api/partition-read/cancel") => {
-            (200, json!({ "ok": true, "cancelled": partition_read::cancel(&state) }))
+            let owner = req.query.get("workspace").map(|id| crate::workspace_window::label(id))
+                .unwrap_or_else(|| "main".into());
+            (200, json!({ "ok": true, "cancelled": partition_read::cancel(&state, &owner) }))
         }
 
         ("POST", "/api/fes/exit") => {
@@ -897,7 +950,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 "started",
                 format!("FEL read 0x{:08x} ({} bytes)", addr, len),
             );
-            let res = run_blocking(move || efex::efel_read_sync(addr, len)).await;
+            let res = run_blocking(move || efex::efel_read_target(addr, len, body.device_id.as_deref())).await;
             match res {
                 Ok(data) => {
                     emit_ai_sync(
@@ -944,7 +997,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 "started",
                 format!("FEL write 0x{:08x} ({} bytes)", addr, len),
             );
-            let res = run_blocking(move || efex::efel_write_sync(addr, body.data)).await;
+            let res = run_blocking(move || efex::efel_write_target(addr, body.data, body.device_id.as_deref())).await;
             match res {
                 Ok(()) => {
                     emit_ai_sync(
@@ -983,7 +1036,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 "started",
                 format!("FEL exec 0x{:08x}", addr),
             );
-            let res = run_blocking(move || efex::efel_exec_sync(addr)).await;
+            let res = run_blocking(move || efex::efel_exec_target(addr, body.device_id.as_deref())).await;
             match res {
                 Ok(()) => {
                     emit_ai_sync(
@@ -1020,7 +1073,14 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("GET", "/api/serial/ports") => {
-            let res = run_blocking(serial::serial_list_ports).await;
+            let res = run_blocking(move || {
+                let mut ports = serial::serial_list_ports()?;
+                if let Some(ws) = workspace {
+                    let allowed = workspace::bound_ports(&ws, &ports);
+                    ports.retain(|port| allowed.contains(&port.port_name));
+                }
+                Ok(ports)
+            }).await;
             match res {
                 Ok(ports) => (200, json!({ "ok": true, "ports": ports })),
                 Err((c, e)) => (c, json!({ "ok": false, "error": e })),
@@ -1042,6 +1102,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                     body.baud_rate,
                     None,
                     None,
+                    body.origin,
                 )
             })
             .await
@@ -1187,23 +1248,72 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 Ok(v) => v,
                 Err((c, e)) => return (c, json!({ "ok": false, "error": e })),
             };
-            emit_ai_sync(
+            let scope = workspace.as_ref().map(|ws| ws.id.as_str()).filter(|id| !id.is_empty());
+            crate::state::emit_workspace_sync(
                 app,
+                scope,
                 "ai",
                 "power",
                 "started",
                 format!("Power '{}' on '{}'", body.action, body.profile_id),
             );
-            match power::power_execute_async(&body.profile_id, &body.action).await {
+            match power::power_execute_async(&body.profile_id, &body.action, scope).await {
                 Ok(msg) => {
-                    emit_ai_sync(app, "ai", "power", "completed", msg.clone());
+                    crate::state::emit_workspace_sync(app, scope, "ai", "power", "completed", msg.clone());
                     (200, json!({ "ok": true, "message": msg }))
                 }
                 Err(e) => {
-                    emit_ai_sync(app, "ai", "power", "error", e.clone());
+                    crate::state::emit_workspace_sync(app, scope, "ai", "power", "error", e.clone());
                     let (c, msg) = map_op_error(e);
                     (c, json!({ "ok": false, "error": msg }))
                 }
+            }
+        }
+
+        ("POST", "/api/workspaces/upsert" | "/api/workspaces/remove") => {
+            if !req.local_plugin_client {
+                return (403,json!({"ok":false,"error":"Use the local OpenixSuit-CE CLI to change workspaces"}));
+            }
+            let worker = app.clone();
+            let result = if req.path.ends_with("/upsert") {
+                match parse_json(&req.body) {
+                    Ok(workspace) => run_blocking(move || monitor::workspace_upsert(worker, workspace)).await,
+                    Err(err) => Err(err),
+                }
+            } else {
+                match parse_json::<Value>(&req.body) {
+                    Ok(body) => match body["id"].as_str().map(str::to_owned) {
+                        Some(id) => run_blocking(move || monitor::workspace_remove(worker,id)).await,
+                        None => Err((400,"Missing workspace ID".to_owned()))
+                    },
+                    Err(err) => Err(err),
+                }
+            };
+            match result {
+                Ok(workspaces) => (200,json!({"ok":true,"workspaces":workspaces})),
+                Err((status,error)) => (status,json!({"ok":false,"error":error})),
+            }
+        }
+
+        ("GET", "/api/workspaces") => match run_blocking(monitor::workspace_list).await {
+            Ok(workspaces) => (200, json!({"ok":true,"workspaces":workspaces})),
+            Err((status,error)) => (status,json!({"ok":false,"error":error})),
+        },
+
+        ("POST", "/api/log-history") => {
+            if !req.local_plugin_client {
+                return (403, json!({"ok":false,"error":"Use the local OpenixSuit-CE CLI to access log history"}));
+            }
+            let request = match parse_json(&req.body) {
+                Ok(request) => request,
+                Err((code,error)) => return (code,json!({"ok":false,"error":error})),
+            };
+            match crate::log_history::dispatch(app, &state, request).await {
+                Ok(data) => {
+                    let partial = data["failed"].as_array().is_some_and(|failed| !failed.is_empty());
+                    (200, json!({"ok":!partial,"data":data}))
+                }
+                Err(error) => (400,json!({"ok":false,"error":error})),
             }
         }
 
@@ -1219,7 +1329,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("GET", "/api/log-storage") => {
-            log_storage_response(log_capture::capture_settings(&state.log_capture).map_err(map_op_error))
+            log_storage_response(state.log_capture.for_workspace(req.query.get("workspace_id").map(String::as_str).filter(|id| !id.is_empty())).and_then(|policy| log_capture::capture_settings(&policy)).map_err(map_op_error))
         }
 
         ("POST", "/api/log-storage") => {
@@ -1227,15 +1337,36 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 Ok(patch) => patch,
                 Err((code, error)) => return (code, json!({ "ok": false, "error": error })),
             };
-            let policy = state.log_capture.clone();
+            let policy = match state.log_capture.for_workspace(req.query.get("workspace_id").map(String::as_str).filter(|id| !id.is_empty())) { Ok(policy) => policy, Err(error) => return (400, json!({"ok":false,"error":error})) };
             let worker_app = app.clone();
             log_storage_response(
                 run_blocking(move || log_capture::patch_capture_settings(&worker_app, &policy, patch)).await,
             )
         }
 
+        ("POST", "/api/log-profiles/remove") => {
+            if !req.local_plugin_client {
+                return (403,json!({"ok":false,"error":"Use the local OpenixSuit-CE CLI to delete a preset"}));
+            }
+            let body: Value = match parse_json(&req.body) {
+                Ok(value) => value,
+                Err((code,error)) => return (code,json!({"ok":false,"error":error})),
+            };
+            let Some(id) = body["id"].as_str().map(str::to_owned) else {
+                return (400,json!({"ok":false,"error":"Missing profile ID"}));
+            };
+            let worker = app.clone();
+            match run_blocking(move || log_profiles::delete_profile(&worker,&id)).await {
+                Ok(()) => (200,json!({"ok":true})),
+                Err((code,error)) => (code,json!({"ok":false,"error":error})),
+            }
+        }
+
         ("GET", "/api/log-profiles") => match run_blocking(log_profiles::log_profiles_list).await {
-            Ok(profiles) => (200, json!({ "ok": true, "profiles": profiles })),
+            Ok(mut profiles) => {
+                if let Some(ws) = &workspace { profiles.retain(|profile| profile.workspace_id.as_deref().unwrap_or("") == ws.id); }
+                (200, json!({ "ok": true, "profiles": profiles }))
+            }
             Err((c, e)) => (c, json!({ "ok": false, "error": e })),
         },
 
@@ -1264,7 +1395,12 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("GET", "/api/log-sessions") => match log_sessions::log_sessions_list(state) {
-            Ok(sessions) => (200, json!({ "ok": true, "sessions": sessions })),
+            Ok(mut sessions) => {
+                if let Some(id) = req.query.get("workspace_id") {
+                    sessions.retain(|session| session.origin.workspace_id.as_deref().unwrap_or_default() == id);
+                }
+                (200, json!({ "ok": true, "sessions": sessions }))
+            }
             Err(error) => (500, json!({ "ok": false, "error": error })),
         },
 
@@ -1273,7 +1409,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 Ok(body) => body,
                 Err((code, error)) => return (code, json!({ "ok": false, "error": error })),
             };
-            match log_sessions::log_session_start(app.clone(), state, body.profile_id, body.source)
+            match log_sessions::log_session_start(app.clone(), state, body.profile_id, body.source, body.origin)
                 .await
             {
                 Ok(session) => (200, json!({ "ok": true, "session": session })),
@@ -1299,7 +1435,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
             }
         }
 
-        ("GET", "/api/serial/bridge") => match serial::bridge::serial_bridge_status(state) {
+        ("GET", "/api/serial/bridge") => match serial::bridge::serial_bridge_status(state, req.query.get("workspace_id").filter(|id| !id.is_empty()).cloned()) {
             Ok(bridge) => (200, json!({ "ok": true, "bridge": bridge })),
             Err(error) => (500, json!({ "ok": false, "error": error })),
         },
@@ -1309,7 +1445,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
                 Ok(body) => body,
                 Err((code, error)) => return (code, json!({ "ok": false, "error": error })),
             };
-            match log_sessions::log_profile_bridge_start(app.clone(), state, body.profile_id).await
+            match log_sessions::log_profile_bridge_start(app.clone(), state, body.profile_id, body.origin).await
             {
                 Ok(bridge) => (200, json!({ "ok": true, "bridge": bridge })),
                 Err(error) => {
@@ -1320,7 +1456,7 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("POST", "/api/serial/bridge/stop") => {
-            match serial::bridge::serial_bridge_stop(app.clone()).await {
+            match serial::bridge::serial_bridge_stop(app.clone(), req.query.get("workspace_id").filter(|id| !id.is_empty()).cloned()).await {
                 Ok(()) => (200, json!({ "ok": true })),
                 Err(error) => {
                     let (code, error) = map_op_error(error);
@@ -1358,7 +1494,10 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("GET", "/api/power/profiles") => match run_blocking(power::power_list_profiles).await {
-            Ok(profiles) => (200, json!({ "ok": true, "profiles": profiles })),
+            Ok(mut profiles) => {
+                if let Some(ws) = &workspace { profiles.retain(|profile| profile.workspace_id.as_deref().unwrap_or("") == ws.id); }
+                (200, json!({ "ok": true, "profiles": profiles }))
+            }
             Err((c, e)) => (c, json!({ "ok": false, "error": e })),
         },
 
@@ -1375,7 +1514,10 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("GET", "/api/triggers/rules") => match run_blocking(triggers::trigger_list_rules).await {
-            Ok(rules) => (200, json!({ "ok": true, "rules": rules })),
+            Ok(mut rules) => {
+                if let Some(ws) = &workspace { rules.retain(|rule| rule.workspace_id.as_deref().unwrap_or("") == ws.id); }
+                (200, json!({ "ok": true, "rules": rules }))
+            }
             Err((c, e)) => (c, json!({ "ok": false, "error": e })),
         },
 
@@ -1392,7 +1534,8 @@ async fn dispatch(app: &AppHandle, req: HttpRequest) -> (u16, Value) {
         }
 
         ("GET", "/api/triggers/incidents") => {
-            let res = run_blocking(triggers::trigger_list_incidents).await;
+            let id = workspace.map(|ws| ws.id).filter(|id| !id.is_empty());
+            let res = run_blocking(move || triggers::trigger_list_incidents(id)).await;
             match res {
                 Ok(incidents) => (200, json!({ "ok": true, "incidents": incidents })),
                 Err((c, e)) => (c, json!({ "ok": false, "error": e })),

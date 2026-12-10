@@ -7,7 +7,7 @@ use crate::serial::SerialSessionHandle;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -28,9 +28,7 @@ impl Default for UsbBackend {
 
 pub struct AppState {
     pub usb_backend: Mutex<UsbBackend>,
-    pub cancel_flash_flag: Arc<AtomicBool>,
-    pub cancel_partition_read: Arc<AtomicBool>,
-    pub busy_op: Arc<Mutex<Option<String>>>,
+    busy_op: Arc<Mutex<Option<BusyOperation>>>,
     pub serial_sessions: Arc<Mutex<HashMap<String, Arc<SerialSessionHandle>>>>,
     pub(crate) serial_bridge: SerialBridgeState,
     pub(crate) serial_bridge_operation: Mutex<()>,
@@ -44,8 +42,6 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             usb_backend: Mutex::new(UsbBackend::Auto),
-            cancel_flash_flag: Arc::new(AtomicBool::new(false)),
-            cancel_partition_read: Arc::new(AtomicBool::new(false)),
             busy_op: Arc::new(Mutex::new(None)),
             serial_sessions: Arc::new(Mutex::new(HashMap::new())),
             serial_bridge: SerialBridgeState::default(),
@@ -58,9 +54,15 @@ impl Default for AppState {
     }
 }
 
-/// RAII guard for exclusive device/flash/EFEL operation locking.
+struct BusyOperation {
+    name: String,
+    owner: String,
+    cancel: Arc<AtomicBool>,
+}
+
 pub struct BusyGuard {
-    lock: Arc<Mutex<Option<String>>>,
+    lock: Arc<Mutex<Option<BusyOperation>>>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl Drop for BusyGuard {
@@ -74,26 +76,56 @@ impl Drop for BusyGuard {
 impl AppState {
     /// Try acquiring the exclusive device/operation lock.
     pub fn try_acquire_busy(&self, operation: &str) -> Result<BusyGuard, String> {
+        self.acquire_for("main", operation)
+    }
+
+    pub fn acquire_for(&self, owner: &str, operation: &str) -> Result<BusyGuard, String> {
         let mut guard = self
             .busy_op
             .lock()
             .map_err(|_| "Busy lock poisoned".to_string())?;
         if let Some(ref current) = *guard {
-            return Err(format!("Device busy: {}", current));
+            return Err(format!("Device busy: {}", current.name));
         }
-        *guard = Some(operation.to_string());
+        let cancel = Arc::new(AtomicBool::new(false));
+        *guard = Some(BusyOperation {
+            name: operation.into(),
+            owner: owner.into(),
+            cancel: cancel.clone(),
+        });
         Ok(BusyGuard {
             lock: Arc::clone(&self.busy_op),
+            cancel,
         })
     }
 
+    pub fn busy_in(&self, owner: &str) -> bool {
+        self.busy_op.lock().ok().is_some_and(|op| op.as_ref().is_some_and(|op| op.owner == owner))
+    }
+
     pub fn current_busy(&self) -> Option<String> {
-        self.busy_op.lock().ok().and_then(|g| g.clone())
+        self.busy_op
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|op| op.name.clone()))
+    }
+
+    pub fn cancel_for(&self, owner: &str, operations: &[&str]) -> bool {
+        self.busy_op.lock().ok().is_some_and(|guard| {
+            guard.as_ref().is_some_and(|task| {
+                if task.owner != owner || !operations.contains(&task.name.as_str()) {
+                    return false;
+                }
+                task.cancel.store(true, Ordering::SeqCst);
+                true
+            })
+        })
     }
 }
 
 #[derive(Clone, Serialize)]
 pub struct AiSyncEventPayload {
+    pub workspace_id: Option<String>,
     pub source: String,
     pub action: String,
     pub status: String,
@@ -107,14 +139,44 @@ pub fn emit_ai_sync(
     status: &str,
     message: impl Into<String>,
 ) {
+    emit_workspace_sync(app, None, source, action, status, message);
+}
+
+pub fn emit_workspace_sync(
+    app: &AppHandle,
+    workspace_id: Option<&str>,
+    source: &str,
+    action: &str,
+    status: &str,
+    message: impl Into<String>,
+) {
     let _ = app.emit(
         "ai-sync-event",
         AiSyncEventPayload {
+            workspace_id: workspace_id.map(str::to_owned),
             source: source.to_string(),
             action: action.to_string(),
             status: status.to_string(),
             message: message.into(),
         },
+    );
+}
+
+pub fn emit_task_sync(
+    app: &AppHandle,
+    owner: &str,
+    source: &str,
+    action: &str,
+    status: &str,
+    message: impl Into<String>,
+) {
+    emit_workspace_sync(
+        app,
+        crate::workspace_window::workspace_from_label(owner).as_deref(),
+        source,
+        action,
+        status,
+        message,
     );
 }
 
@@ -194,4 +256,24 @@ pub fn save_json_pretty<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), S
     }
     let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_can_cancel_the_active_operation() {
+        let state = AppState::default();
+        let task = state.acquire_for("A", "flash").unwrap();
+        assert!(!state.cancel_for("B", &["flash"]));
+        assert!(!state.cancel_for("A", &["partition-read"]));
+        assert!(!task.cancel.load(Ordering::SeqCst));
+        assert!(state.cancel_for("A", &["flash"]));
+        assert!(task.cancel.load(Ordering::SeqCst));
+        drop(task);
+        let next = state.acquire_for("B", "flash").unwrap();
+        assert!(!next.cancel.load(Ordering::SeqCst));
+        assert!(!state.cancel_for("A", &["flash"]));
+    }
 }

@@ -1,6 +1,8 @@
+import { SerialLineFields } from "../components/SerialLineFields";
 import { useTranslation } from "react-i18next";
 import { adbDeviceKey, resolveAdbDevice, type AdbDevice } from "../components/TopBar";
-import type { SerialCharset, SerialFormat, SerialLineEnding, SerialPortInfo } from "../types/workbench";
+import { workspaceAdbName } from "../utils/workspaceBindings";
+import type { DeviceWorkspace, SerialCharset, SerialFormat, SerialLineEnding, SerialPortInfo } from "../types/workbench";
 import { LogColorRuleList } from "./LogColorSettings";
 import type { SerialPaneState } from "./SerialPage";
 
@@ -15,6 +17,7 @@ const CHECKBOX = "flex items-center gap-2 text-xs text-slate-700 dark:text-slate
 const TITLE = "mb-2 text-xs font-semibold text-slate-800 dark:text-slate-200";
 
 interface SerialPaneSettingsProps {
+  workspace?: DeviceWorkspace | null;
   pane: SerialPaneState;
   paneNumber: number;
   ports: readonly SerialPortInfo[];
@@ -27,6 +30,7 @@ interface SerialPaneSettingsProps {
 export function SerialPaneSettings({
   pane,
   paneNumber,
+  workspace,
   ports,
   adbDevices,
   adbSerial,
@@ -42,6 +46,7 @@ export function SerialPaneSettings({
 
   return (
     <div className="min-w-0 space-y-4">
+      {!workspace && <p className="text-xs text-slate-500">{isEn ? "Open a device workspace to bind a new connection." : "请在设备工作区绑定新的连接。"}</p>}
       <div className="grid gap-3 sm:grid-cols-2">
         <label className={FIELD}>
           {t("multiLog.paneLabel")}
@@ -77,14 +82,14 @@ export function SerialPaneSettings({
               {t("multiLog.adbDevice")}
               <select
                 value={adbDevice ? adbDeviceKey(adbDevice) : adbSerial}
-                disabled={busy}
+                disabled={busy || !workspace}
                 onChange={(event) => onChange({ adbSerial: event.target.value })}
                 className="ui-select w-full font-mono"
               >
                 <option value="">{t("multiLog.pickAdb")}</option>
                 {adbDevices.map((device) => (
                   <option key={adbDeviceKey(device)} value={adbDeviceKey(device)}>
-                    {device.serial}{device.usb_path ? ` · ${device.usb_path}` : ""}
+                    {workspace && workspaceAdbName(workspace, device, adbDevices) || device.serial}{device.usb_path ? ` · ${device.usb_path}` : ""}
                   </option>
                 ))}
                 {adbSerial && !adbDevice && (
@@ -110,17 +115,19 @@ export function SerialPaneSettings({
               <select
                 value={pane.portName}
                 title={pane.portName || undefined}
-                disabled={busy}
+                disabled={busy || !workspace}
                 onChange={(event) => onChange({ portName: event.target.value })}
                 className="ui-select w-full font-mono"
               >
                 <option value="">{isEn ? "Select a port" : "选择串口"}</option>
-                {ports.map((port) => (
+                {workspace ? workspace.serial_ports.filter((slot) => slot.port_name).map((slot) => (
+                  <option key={slot.port_name} value={slot.port_name}>{slot.label} · {slot.port_name}</option>
+                )) : ports.map((port) => (
                   <option key={port.port_name} value={port.port_name}>
                     {port.port_name}{port.product ? ` (${port.product})` : ""}
                   </option>
                 ))}
-                {pane.portName && !hasPort && <option value={pane.portName}>{pane.portName}</option>}
+                {pane.portName && !hasPort && !workspace?.serial_ports.some((slot) => slot.port_name === pane.portName) && <option value={pane.portName}>{pane.portName}</option>}
               </select>
             </label>
             <div className="grid min-w-0 grid-cols-2 gap-2">
@@ -128,7 +135,7 @@ export function SerialPaneSettings({
                 {isEn ? "Baud rate" : "波特率"}
                 <select
                   value={pane.customBaud ? CUSTOM_BAUD : pane.baudRate}
-                  disabled={busy}
+                  disabled={busy || !!workspace}
                   onChange={(event) => {
                     const value = event.target.value;
                     onChange(value === CUSTOM_BAUD
@@ -149,7 +156,7 @@ export function SerialPaneSettings({
                     min={1}
                     max={4000000}
                     value={pane.baudRate}
-                    disabled={busy}
+                    disabled={busy || !!workspace}
                     onChange={(event) => onChange({
                       baudRate: Math.max(1, Math.floor(Number(event.target.value) || 0)),
                     })}
@@ -165,56 +172,7 @@ export function SerialPaneSettings({
       {!isAdb && (
         <section className="border-t border-slate-200 pt-3 dark:border-slate-800">
           <h3 className={TITLE}>{isEn ? "Serial line" : "线路参数"}</h3>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <label className={FIELD}>
-              {isEn ? "Data bits" : "数据位"}
-              <select
-                value={pane.coding.data_bits}
-                disabled={busy}
-                onChange={(event) => onChange({ coding: { ...pane.coding, data_bits: Number(event.target.value) } })}
-                className="ui-select w-full font-mono"
-              >
-                {[5, 6, 7, 8].map((value) => <option key={value} value={value}>{value}</option>)}
-              </select>
-            </label>
-            <label className={FIELD}>
-              {isEn ? "Parity" : "校验位"}
-              <select
-                value={pane.coding.parity}
-                disabled={busy}
-                onChange={(event) => onChange({ coding: { ...pane.coding, parity: event.target.value } })}
-                className="ui-select w-full"
-              >
-                <option value="none">{isEn ? "No parity" : "无校验"}</option>
-                <option value="even">{isEn ? "Even" : "偶校验"}</option>
-                <option value="odd">{isEn ? "Odd" : "奇校验"}</option>
-              </select>
-            </label>
-            <label className={FIELD}>
-              {isEn ? "Stop bits" : "停止位"}
-              <select
-                value={pane.coding.stop_bits}
-                disabled={busy}
-                onChange={(event) => onChange({ coding: { ...pane.coding, stop_bits: Number(event.target.value) } })}
-                className="ui-select w-full font-mono"
-              >
-                {[1, 2].map((value) => <option key={value} value={value}>{value}</option>)}
-              </select>
-            </label>
-            <label className={FIELD}>
-              {isEn ? "Flow control" : "流控"}
-              <select
-                value={pane.coding.flow_control}
-                disabled={busy}
-                onChange={(event) => onChange({ coding: { ...pane.coding, flow_control: event.target.value } })}
-                className="ui-select w-full"
-              >
-                <option value="none">{isEn ? "No flow" : "无流控"}</option>
-                <option value="software">{isEn ? "XON/XOFF" : "软流控 (XON/XOFF)"}</option>
-                <option value="hardware">{isEn ? "RTS/CTS" : "硬流控 (RTS/CTS)"}</option>
-              </select>
-            </label>
-          </div>
+          <SerialLineFields value={pane.coding} disabled={busy || !!workspace} onChange={(coding) => onChange({ coding })}/>
           <div className="mt-3 flex items-center gap-2">
             {(["dtr", "rts"] as const).map((signal) => (
               <button

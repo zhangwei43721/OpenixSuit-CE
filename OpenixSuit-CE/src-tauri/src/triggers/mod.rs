@@ -2,7 +2,7 @@ use crate::adb;
 use crate::power;
 use crate::serial;
 use crate::state::{
-    app_data_dir, emit_ai_sync, epoch_ms, epoch_secs, load_json_or_default, save_json_pretty,
+    app_data_dir, emit_workspace_sync, epoch_ms, epoch_secs, load_json_or_default, save_json_pretty,
     AppState,
 };
 use regex::Regex;
@@ -44,6 +44,7 @@ pub struct TriggerAction {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct TriggerRule {
+    pub workspace_id: Option<String>,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -59,6 +60,7 @@ pub struct TriggerRule {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct IncidentReport {
+    pub workspace_id: Option<String>,
     pub id: String,
     pub rule_id: String,
     pub rule_name: String,
@@ -220,7 +222,7 @@ async fn execute_rule_and_report(
                 } else {
                     action.power_action.trim()
                 };
-                let res = power::power_execute_async(&action.power_profile_id, act).await;
+                let res = power::power_execute_async(&action.power_profile_id, act, rule.workspace_id.as_deref()).await;
                 match res {
                     Ok(msg) => action_results.push(format!("power_control: OK - {}", msg)),
                     Err(err) => action_results.push(format!("power_control: ERR - {}", err)),
@@ -228,8 +230,19 @@ async fn execute_rule_and_report(
             }
 
             "adb_reboot" => {
-                let target_serial = action.serial_data.trim().to_string();
-                let res = tokio::task::spawn_blocking(move || adb::adb_reboot(target_serial)).await;
+                let requested = action.serial_data.trim().to_owned();
+                let scope = rule.workspace_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let workspace = crate::monitor::workspaces::configured_workspace(scope.as_deref())?;
+                    let target = match workspace {
+                        Some(workspace) => {
+                            if requested.is_empty() { return Err("Select the ADB target for this rule".into()); }
+                            crate::ipc_server::workspace::adb_target(&workspace, &requested)?
+                        }
+                        None => requested,
+                    };
+                    adb::adb_reboot(target)
+                }).await;
                 match res {
                     Ok(Ok(())) => action_results.push("adb_reboot: OK".to_string()),
                     Ok(Err(err)) => action_results.push(format!("adb_reboot: ERR - {}", err)),
@@ -325,7 +338,7 @@ async fn execute_rule_and_report(
                     .then(|| action.adb_serial.trim().to_owned())
                     .or_else(|| lifecycle_device.map(str::to_owned));
                 let result = crate::plugins::run_trigger(&app, action.plugin_id.clone(), action.plugin_action.clone(),
-                    device, action.plugin_inputs.clone(), incident).await;
+                    device, action.plugin_inputs.clone(), incident, rule.workspace_id.clone()).await;
                 match result {
                     Ok(run_id) => action_results.push(format!("plugin_action: {run_id}")),
                     Err(error) => action_results.push(format!("plugin_action: ERR - {error}")),
@@ -359,6 +372,7 @@ async fn execute_rule_and_report(
     }
 
     let report = IncidentReport {
+        workspace_id: rule.workspace_id.clone(),
         id: id.clone(),
         rule_id: rule.id.clone(),
         rule_name: rule.name.clone(),
@@ -377,8 +391,8 @@ async fn execute_rule_and_report(
     }
 
     let _ = app.emit("trigger-fired", &report);
-    emit_ai_sync(
-        &app,
+    emit_workspace_sync(
+        &app, report.workspace_id.as_deref(),
         "trigger",
         "incident",
         "completed",
@@ -391,7 +405,7 @@ async fn execute_rule_and_report(
     report
 }
 
-pub fn on_serial_line(app: &AppHandle, session_id: &str, port_name: &str, line: &str) {
+pub fn on_serial_line(app: &AppHandle, session_id: &str, port_name: &str, line: &str, workspace_id: Option<&str>) {
     let now = epoch_secs();
     let mut fired_rules: Vec<TriggerRule> = Vec::new();
     let mut dirty = false;
@@ -407,7 +421,7 @@ pub fn on_serial_line(app: &AppHandle, session_id: &str, port_name: &str, line: 
         };
 
         for rule in rules_guard.iter_mut() {
-            if !rule.enabled {
+            if !rule.enabled || rule.workspace_id.as_deref() != workspace_id {
                 continue;
             }
             if !rule.target_session_id.is_empty() && rule.target_session_id != session_id {
@@ -476,11 +490,12 @@ pub fn on_serial_line(app: &AppHandle, session_id: &str, port_name: &str, line: 
     }
 }
 
-pub(crate) fn on_device_event(app: &AppHandle, kind: &str, device: &str) {
+pub(crate) fn on_device_event(app: &AppHandle, kind: &str, device: &str, workspace_id: Option<&str>) {
     let now = epoch_secs();
     let Ok(mut rules) = rules_mutex().lock() else { return };
     let mut matched = Vec::new();
     for rule in rules.iter_mut().filter(|rule| rule.enabled && rule.condition.kind == kind) {
+        if rule.workspace_id.as_deref() != workspace_id { continue; }
         let filter = rule.condition.pattern.trim();
         if (!filter.is_empty() && filter != device)
             || (rule.last_triggered_at > 0 && now.saturating_sub(rule.last_triggered_at) < rule.cooldown_secs)
@@ -509,7 +524,20 @@ pub(crate) fn on_device_event(app: &AppHandle, kind: &str, device: &str) {
     }
 }
 
-async fn poll_device_edges(app: &AppHandle, previous: &mut Option<std::collections::BTreeSet<String>>) {
+fn device_event_scopes<'a>(
+    workspaces: &'a [crate::monitor::DeviceWorkspace],
+    is_bound: impl Fn(&crate::monitor::DeviceWorkspace) -> bool,
+) -> Vec<Option<&'a str>> {
+    let mut owners: Vec<_> = workspaces.iter().filter(|workspace| is_bound(workspace))
+        .map(|workspace| (!workspace.id.is_empty()).then_some(workspace.id.as_str()))
+        .collect();
+    if owners.is_empty() && !workspaces.iter().any(|workspace| workspace.id.is_empty()) {
+        owners.push(None);
+    }
+    owners
+}
+
+async fn poll_device_edges(app: &AppHandle, previous: &mut Option<std::collections::BTreeSet<(Option<String>, String)>>) {
     let needed = rules_mutex().lock().is_ok_and(|rules|
         rules.iter().any(|rule| rule.enabled && rule.condition.kind == "device_online"));
     if !needed {
@@ -522,25 +550,31 @@ async fn poll_device_edges(app: &AppHandle, previous: &mut Option<std::collectio
         backend.clone()
     };
     let result = tokio::task::spawn_blocking(move || {
-        let adb = adb::adb_list_devices().map(|devices| devices.into_iter()
-            .filter(|device| device.is_online()).map(|device| device.target().to_owned()).collect::<Vec<_>>());
-        let fel = crate::efex::scan_devices_with_backend(&backend)
-            .into_iter().map(|device| device.id).collect::<Vec<_>>();
-        (adb, fel)
+        let workspaces = crate::monitor::workspace_list()?;
+        let adb = adb::adb_list_devices().map(|devices| devices.iter().filter(|device| device.is_online())
+            .flat_map(|device| {
+                device_event_scopes(&workspaces, |workspace| crate::ipc_server::workspace::has_adb(workspace, &devices, device))
+                    .into_iter().map(|scope| (scope.map(str::to_owned), device.target().to_owned()))
+            }).collect::<Vec<_>>());
+        let fel_devices = crate::efex::scan_devices_with_backend(&backend);
+        let fel = fel_devices.iter().filter(|device| fel_devices.iter().filter(|other| other.id == device.id).count() == 1)
+            .flat_map(|device| {
+                device_event_scopes(&workspaces, |workspace| crate::ipc_server::workspace::has_fel(workspace, device))
+                    .into_iter().map(|scope| (scope.map(str::to_owned), device.id.clone()))
+            }).collect::<Vec<_>>();
+        Ok::<_, String>((adb, fel))
     }).await;
-    if let Ok((adb, fel)) = result {
+    if let Ok(Ok((adb, fel))) = result {
         let mut current = fel.into_iter().collect::<std::collections::BTreeSet<_>>();
         match adb {
             Ok(devices) => current.extend(devices),
-            Err(_) => {
-                if let Some(previous) = previous.as_ref() {
-                    current.extend(previous.iter().filter(|id| !id.starts_with("bus:")).cloned());
-                }
-            }
+            Err(_) => if let Some(previous) = previous.as_ref() {
+                current.extend(previous.iter().filter(|(_, id)| !id.starts_with("bus:")).cloned());
+            },
         }
         if let Some(previous) = previous.as_ref() {
-            for device in current.difference(previous) {
-                on_device_event(app, "device_online", device);
+            for (scope, device) in current.difference(previous) {
+                on_device_event(app, "device_online", device, scope.as_deref());
             }
         }
         *previous = Some(current);
@@ -560,7 +594,7 @@ pub fn start_trigger_watcher(app: AppHandle) {
             let now_ms = epoch_ms();
             let now_secs = now_ms / 1000;
 
-            let sessions_snapshot: Vec<(String, String, u64)> = {
+            let mut sessions_snapshot: Vec<(String, String, u64, Option<String>)> = {
                 let state = app.state::<AppState>();
                 let Ok(guard) = state.serial_sessions.lock() else {
                     continue;
@@ -573,10 +607,20 @@ pub fn start_trigger_watcher(app: AppHandle) {
                             s.id.clone(),
                             s.port_name.clone(),
                             s.last_rx_epoch_ms.load(Ordering::Relaxed),
+                            s.origin.workspace_id.clone(),
                         )
                     })
                     .collect()
             };
+
+            if let Ok(adb_logs) = app.state::<AppState>().adb_log_sessions.lock() {
+                sessions_snapshot.extend(adb_logs.values().filter_map(|handle| {
+                    let scope = handle.session.origin.workspace_id.clone();
+                    if let crate::log_sessions::LogSessionSource::Adb { serial, .. } = &handle.session.source {
+                        Some((handle.session.id.clone(), serial.clone(), handle.last_rx.load(Ordering::Relaxed), scope))
+                    } else { None }
+                }));
+            }
 
             if sessions_snapshot.is_empty() {
                 continue;
@@ -601,7 +645,8 @@ pub fn start_trigger_watcher(app: AppHandle) {
                         continue;
                     }
 
-                    for (sid, pname, last_rx_ms) in &sessions_snapshot {
+                    for (sid, pname, last_rx_ms, workspace_id) in &sessions_snapshot {
+                        if &rule.workspace_id != workspace_id { continue; }
                         if !rule.target_session_id.is_empty() && &rule.target_session_id != sid {
                             continue;
                         }
@@ -683,6 +728,37 @@ pub fn trigger_save_rules(
     Ok(())
 }
 
+pub(crate) fn copy_drafts(
+    app: &AppHandle,
+    source: &crate::monitor::DeviceWorkspace,
+    target: &crate::monitor::DeviceWorkspace,
+) -> Result<(), String> {
+    let rules = trigger_list_rules()?;
+    for mut rule in rules.iter().filter(|r| r.workspace_id.as_ref() == Some(&source.id)).cloned() {
+        rule.id = crate::monitor::workspaces::copied_id(&target.id, &rule.id);
+        if rules.iter().any(|previous| previous.id == rule.id) { continue; }
+        rule.workspace_id = Some(target.id.clone());
+        rule.target_session_id.clear();
+        let rebind_adb = |value: &str| source.adb_targets.iter().find(|slot| slot.target == value)
+            .and_then(|old| target.adb_targets.iter().find(|slot| slot.label == old.label))
+            .map(|slot| slot.target.clone()).unwrap_or_default();
+        if matches!(rule.condition.kind.as_str(), "device_online" | "flash_completed") {
+            rule.condition.pattern = rebind_adb(&rule.condition.pattern);
+        }
+        for action in &mut rule.actions {
+            action.adb_serial = rebind_adb(&action.adb_serial);
+            action.power_profile_id.clear();
+            if action.kind == "plugin_action" {
+                for key in ["device", "device_id", "serial", "adb_serial", "port_name", "session_id", "workspace_id"] {
+                    action.plugin_inputs.remove(key);
+                }
+            }
+        }
+        save_rule_draft(app, rule)?;
+    }
+    Ok(())
+}
+
 pub fn save_rule_draft(app: &AppHandle, mut rule: TriggerRule) -> Result<TriggerRule, String> {
     if rule.id.trim().is_empty() || rule.name.trim().is_empty() {
         return Err("A rule draft requires an ID and a name".to_string());
@@ -727,7 +803,7 @@ pub fn save_rule_draft(app: &AppHandle, mut rule: TriggerRule) -> Result<Trigger
         .map_err(|_| "Trigger rules lock poisoned".to_string())?;
     let mut updated = current.clone();
     if let Some(previous) = updated.iter_mut().find(|previous| previous.id == rule.id) {
-        if !previous.draft || previous.enabled {
+        if previous.workspace_id != rule.workspace_id || !previous.draft || previous.enabled {
             return Err(format!(
                 "Rule '{}' is already confirmed. Use a new draft ID",
                 rule.id
@@ -772,7 +848,7 @@ pub async fn trigger_test_rule(
                 .map(|s| s.port_name.clone())
                 .unwrap_or_default();
             (rule.target_session_id.clone(), pname)
-        } else if let Some(first) = guard.values().next() {
+        } else if let Some(first) = guard.values().find(|s| s.origin.workspace_id == rule.workspace_id) {
             (first.id.clone(), first.port_name.clone())
         } else {
             (String::new(), String::new())
@@ -785,6 +861,7 @@ pub async fn trigger_test_rule(
     }
     let now = epoch_secs();
     Ok(IncidentReport {
+        workspace_id: rule.workspace_id.clone(),
         id: format!("preview-{}", epoch_ms()),
         rule_id: rule.id,
         rule_name: rule.name,
@@ -832,19 +909,8 @@ fn preview_test_condition(
             preview_line_condition(&rule.condition, sample_line, current)?
         }
         "timeout" => {
-            let sessions = state
-                .serial_sessions
-                .lock()
-                .map_err(|_| "Serial sessions lock poisoned".to_string())?;
-            let session = sessions
-                .get(session_id)
-                .filter(|session| session.connected.load(Ordering::Relaxed));
-            session
-                .map(|session| {
-                    epoch_ms().saturating_sub(session.last_rx_epoch_ms.load(Ordering::Relaxed))
-                        >= rule.condition.timeout_secs.saturating_mul(1000)
-                })
-                .unwrap_or(false)
+            test_source(state, session_id, &rule.workspace_id).is_some_and(|(_, connected, last_rx)|
+                connected && epoch_ms().saturating_sub(last_rx) >= rule.condition.timeout_secs.saturating_mul(1000))
         }
         other => return Err(format!("Unknown trigger condition: {other}")),
     };
@@ -868,7 +934,7 @@ fn preview_test_condition(
 
 #[cfg(test)]
 mod preview_tests {
-    use super::{preview_line_condition, TriggerCondition};
+    use super::{device_event_scopes, preview_line_condition, TriggerCondition};
 
     fn condition(kind: &str, pattern: &str, count_threshold: u32) -> TriggerCondition {
         TriggerCondition {
@@ -897,12 +963,37 @@ mod preview_tests {
     }
 
     #[test]
+    fn default_online_rule_receives_only_devices_bound_to_the_default_workspace() {
+        use crate::monitor::DeviceWorkspace;
+
+        let default = DeviceWorkspace::default();
+        let other = DeviceWorkspace { id: "other".into(), ..Default::default() };
+        let workspaces = vec![default, other];
+        assert!(device_event_scopes(&workspaces, |_| false).is_empty());
+        assert_eq!(device_event_scopes(&workspaces, |ws| ws.id.is_empty()), vec![None]);
+        assert_eq!(device_event_scopes(&workspaces, |ws| ws.id == "other"), vec![Some("other")]);
+        assert_eq!(device_event_scopes(&workspaces[1..], |_| false), vec![None]);
+    }
+
+    #[test]
     fn preview_count_checks_next_hit_without_advancing_counter() {
         let threshold = condition("count", "panic", 3);
         let current_count = 1;
         assert!(!preview_line_condition(&threshold, "panic", current_count).unwrap());
         assert!(preview_line_condition(&threshold, "panic", current_count + 1).unwrap());
         assert_eq!(current_count, 1);
+    }
+}
+
+fn test_source(state: &AppState, id: &str, workspace_id: &Option<String>) -> Option<(String, bool, u64)> {
+    if let Some(session) = state.serial_sessions.lock().ok()?.get(id).filter(|s| &s.origin.workspace_id == workspace_id) {
+        return Some((session.port_name.clone(), session.connected.load(Ordering::Relaxed), session.last_rx_epoch_ms.load(Ordering::Relaxed)));
+    }
+    let logs = state.adb_log_sessions.lock().ok()?;
+    let session = logs.get(id).filter(|s| &s.session.origin.workspace_id == workspace_id)?;
+    match &session.session.source {
+        crate::log_sessions::LogSessionSource::Adb { serial, .. } => Some((serial.clone(), true, session.last_rx.load(Ordering::Relaxed))),
+        _ => None,
     }
 }
 
@@ -921,21 +1012,7 @@ pub fn trigger_preview_rule(
     } else {
         session_id
     };
-    let (port_name, connected) = {
-        let sessions = state
-            .serial_sessions
-            .lock()
-            .map_err(|_| "Serial sessions lock poisoned".to_string())?;
-        sessions
-            .get(&session_id)
-            .map(|session| {
-                (
-                    session.port_name.clone(),
-                    session.connected.load(Ordering::Relaxed),
-                )
-            })
-            .unwrap_or_default()
-    };
+    let (port_name, connected, _) = test_source(&state, &session_id, &rule.workspace_id).unwrap_or_default();
     let (matched, condition_result) =
         preview_test_condition(&rule, &sample_line, &session_id, &state)?;
     Ok(TriggerTestPreview {
@@ -985,17 +1062,8 @@ pub async fn trigger_execute_test_rule(
     if actions.len() != indexes.len() {
         return Err("An action changed after preview".to_string());
     }
-    let port_name = {
-        let sessions = state
-            .serial_sessions
-            .lock()
-            .map_err(|_| "Serial sessions lock poisoned".to_string())?;
-        sessions
-            .get(&session_id)
-            .filter(|session| session.connected.load(Ordering::Relaxed))
-            .map(|session| session.port_name.clone())
-            .ok_or_else(|| "Selected serial session is no longer connected".to_string())?
-    };
+    let (port_name, _, _) = test_source(&state, &session_id, &rule.workspace_id)
+        .filter(|(_, connected, _)| *connected).ok_or("Selected source is no longer connected in this workspace")?;
     if port_name != confirmed_port_name {
         return Err("Confirmed serial port changed after preview".to_string());
     }
@@ -1006,7 +1074,7 @@ pub async fn trigger_execute_test_rule(
 }
 
 #[tauri::command]
-pub fn trigger_list_incidents() -> Result<Vec<IncidentReport>, String> {
+pub fn trigger_list_incidents(workspace_id: Option<String>) -> Result<Vec<IncidentReport>, String> {
     let dir = incidents_dir()?;
     let entries = fs::read_dir(&dir).map_err(|e| format!("Failed to read incidents dir: {}", e))?;
     let mut list = Vec::new();
@@ -1017,7 +1085,7 @@ pub fn trigger_list_incidents() -> Result<Vec<IncidentReport>, String> {
         }
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(report) = serde_json::from_str::<IncidentReport>(&content) {
-                list.push(report);
+                if report.workspace_id == workspace_id { list.push(report); }
             }
         }
     }
@@ -1026,14 +1094,14 @@ pub fn trigger_list_incidents() -> Result<Vec<IncidentReport>, String> {
 }
 
 #[tauri::command]
-pub fn trigger_clear_incidents(app: AppHandle) -> Result<(), String> {
-    let dir = incidents_dir()?;
-    let entries = fs::read_dir(&dir).map_err(|e| format!("Failed to read incidents dir: {}", e))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            let _ = fs::remove_file(&path);
-        }
+pub fn trigger_clear_incidents(app: AppHandle, workspace_id: Option<String>) -> Result<(), String> {
+    let directory = incidents_dir()?;
+    let mut removed = Vec::new();
+    for report in trigger_list_incidents(workspace_id)? {
+        let id = report.id;
+        if std::path::Path::new(&id).file_name().and_then(|name| name.to_str()) != Some(id.as_str()) { continue; }
+        fs::remove_file(directory.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
+        removed.push(id);
     }
-    crate::incident_analysis::clear(&app)
+    crate::incident_analysis::clear(&app, &removed)
 }

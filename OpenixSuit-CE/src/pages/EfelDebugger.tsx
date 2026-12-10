@@ -1,3 +1,4 @@
+import { workspaceKey } from "../workspaceWindow";
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -28,17 +29,19 @@ function addressText(value: number) {
 }
 
 export function EfelDebugger({
-  theme,
+  devices, onScan, theme,
   onLog,
 }: {
+  devices: DeviceInfo[];
+  onScan: () => Promise<unknown>;
   theme: "dark" | "light";
   onLog: (msg: string) => void;
 }) {
   const { t } = useTranslation();
-  const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [address, setAddress] = useState(() => localStorage.getItem("efel_address") || "0x001003c8");
-  const [length, setLength] = useState(() => Number(localStorage.getItem("efel_length")) || 256);
-  const [arch, setArch] = useState(() => localStorage.getItem("efel_arch") || "riscv32");
+  const deviceId = devices.length === 1 ? devices[0].id : "";
+  const [address, setAddress] = useState(() => localStorage.getItem(workspaceKey("efel_address")) || "0x001003c8");
+  const [length, setLength] = useState(() => Number(localStorage.getItem(workspaceKey("efel_length"))) || 256);
+  const [arch, setArch] = useState(() => localStorage.getItem(workspaceKey("efel_arch")) || "riscv32");
   const [writeAddr, setWriteAddr] = useState("");
   const [writeFilePath, setWriteFilePath] = useState("");
   const [initFilePath, setInitFilePath] = useState("");
@@ -54,7 +57,7 @@ export function EfelDebugger({
   const jumpAddress = parseAddress(jumpAddr);
   const invalidLength = !Number.isInteger(length) || length < 1 || length > 1024 * 1024;
   const invalidReadRange = readAddress !== null && readAddress + length > 0x100000000;
-  const busy = loading || actionBusy;
+  const busy = loading || actionBusy || !deviceId;
 
 
   const pushLog = (msg: string) => {
@@ -62,31 +65,16 @@ export function EfelDebugger({
     onLog(msg);
   };
 
-  const scanDevices = async () => {
-    try {
-      const list = await invoke<DeviceInfo[]>("scan_devices");
-      setDevices(list);
-      if (list.length === 0) {
-        pushLog("Scan devices: 0");
-      } else {
-        const desc = list.map((d) => `${d.chip} [${d.mode}]`).join("; ");
-        pushLog(`Scan devices: ${list.length} -> ${desc}`);
-      }
-    } catch (err) {
-      pushLog(String(err));
-    }
-  };
-
   const readAndDisasm = async () => {
     if (busy || readAddress === null || invalidLength || invalidReadRange) return;
     setLoading(true);
     setResult(null);
-    localStorage.setItem("efel_address", address);
-    localStorage.setItem("efel_length", String(length));
-    localStorage.setItem("efel_arch", arch);
+    localStorage.setItem(workspaceKey("efel_address"), address);
+    localStorage.setItem(workspaceKey("efel_length"), String(length));
+    localStorage.setItem(workspaceKey("efel_arch"), arch);
     try {
       const addrNum = readAddress;
-      const bytes = await invoke<number[]>("fel_read_mem", { address: addrNum, length });
+      const bytes = await invoke<number[]>("fel_read_mem", { deviceId, address: addrNum, length });
       setRawBytes(bytes);
       const insns = await invoke<DisasmInsn[]>("disassemble_bytes", {
         arch,
@@ -147,7 +135,7 @@ export function EfelDebugger({
   const doWriteFile = () => {
     if (!writeFilePath || writeAddress === null) return;
     void runAction(async () => {
-      const bytes = await invoke<number>("fel_write_file", { address: writeAddress, filePath: writeFilePath });
+      const bytes = await invoke<number>("fel_write_file", { deviceId, address: writeAddress, filePath: writeFilePath });
       return t("efel.writeSuccess", { address: addressText(writeAddress), bytes });
     });
   };
@@ -155,7 +143,7 @@ export function EfelDebugger({
   const doInitDram = () => {
     if (!initFilePath) return;
     void runAction(async () => {
-      const lines = await invoke<string[]>("fel_init_dram", { filePath: initFilePath });
+      const lines = await invoke<string[]>("fel_init_dram", { deviceId, filePath: initFilePath });
       return lines.join("\n");
     });
   };
@@ -163,7 +151,7 @@ export function EfelDebugger({
   const doJump = () => {
     if (jumpAddress === null) return;
     void runAction(async () => {
-      await invoke("fel_exec", { address: jumpAddress });
+      await invoke("fel_exec", { deviceId, address: jumpAddress });
       return t("efel.jumpSuccess", { address: addressText(jumpAddress) });
     });
   };
@@ -179,7 +167,7 @@ export function EfelDebugger({
             </span>
           </div>
           <div className="space-y-3 p-4">
-            <button onClick={scanDevices} className="ui-btn-primary w-full py-2">
+            <button onClick={onScan} className="ui-btn-primary w-full py-2">
               {t("efel.scan")}
             </button>
             <div className="space-y-1.5 text-slate-500 dark:text-slate-400">
@@ -410,7 +398,7 @@ export function EfelDebugger({
             value={arch}
             onChange={(e) => {
               setArch(e.target.value);
-              localStorage.setItem("efel_arch", e.target.value);
+              localStorage.setItem(workspaceKey("efel_arch"), e.target.value);
             }}
             className="ui-select"
           >

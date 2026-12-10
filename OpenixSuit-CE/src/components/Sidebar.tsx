@@ -15,20 +15,16 @@ import {
   Download,
   FolderSync,
   GripVertical,
-  Pencil,
-  Plus,
   RotateCcw,
   Settings,
   Smartphone,
   SquareTerminal,
   Terminal,
-  Trash2,
   Zap,
 } from "lucide-react";
 import { PluginTabItem } from "../types/plugin";
 import { ExtensionIcon } from "./ExtensionIcon";
 import { useSidebarDrag } from "./useSidebarDrag";
-import { DeviceWorkspace } from "../types/workbench";
 
 export type CoreTabKey =
   | "firmware"
@@ -143,12 +139,6 @@ interface SidebarProps {
   collapsed: boolean;
   locked: boolean;
   extensionTabs: PluginTabItem[];
-  workspaces: DeviceWorkspace[];
-  activeWorkspaceId: string | null;
-  onSelectWorkspace: (id: string | null) => void;
-  onAddWorkspace: () => void;
-  onEditWorkspace: (ws: DeviceWorkspace) => void;
-  onDeleteWorkspace: (id: string) => void;
   onSelect: (tab: TabKey) => void;
   onToggleCollapse: () => void;
 }
@@ -158,12 +148,6 @@ export function Sidebar({
   collapsed,
   locked,
   extensionTabs,
-  workspaces,
-  activeWorkspaceId,
-  onSelectWorkspace,
-  onAddWorkspace,
-  onEditWorkspace,
-  onDeleteWorkspace,
   onSelect,
   onToggleCollapse,
 }: SidebarProps) {
@@ -274,7 +258,6 @@ export function Sidebar({
     setLayout(getDefaultLayout());
   };
 
-  const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) || null;
   const showEditMode = editingOrder && !collapsed;
   const startDrag = useSidebarDrag(showEditMode && !locked);
 
@@ -304,99 +287,49 @@ export function Sidebar({
       style={{ width: collapsed ? 60 : 226 }}
       className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 transition-all dark:border-slate-800 dark:bg-slate-900"
     >
-      <div className="flex items-center justify-between border-b border-slate-200 px-2.5 py-2.5 dark:border-slate-800">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-slate-200 px-1 dark:border-slate-800">
         <button
+          type="button"
           disabled={locked}
           onClick={onToggleCollapse}
-          className="flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs text-slate-500 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:text-white"
+          aria-label={t(collapsed ? "nav.expand" : "nav.collapse")}
+          title={t(collapsed ? "nav.expand" : "nav.collapse")}
+          className="flex h-6 shrink-0 items-center gap-1 rounded-md px-1 text-xs text-slate-500 hover:bg-slate-200 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
         >
-          {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+          {collapsed ? <ChevronRight className="size-4" /> : <ChevronLeft className="size-4" />}
           {!collapsed && <span>{t("nav.collapse")}</span>}
         </button>
 
         {!collapsed && (
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center">
             {showEditMode && (
               <button
                 type="button"
                 disabled={locked}
                 onClick={resetLayout}
                 title={t("nav.resetOrder")}
-                className="rounded-md p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700 disabled:opacity-50 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                aria-label={t("nav.resetOrder")}
+                className="flex size-6 items-center justify-center rounded-md text-slate-500 hover:bg-slate-200 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
               >
-                <RotateCcw className="h-3.5 w-3.5" />
+                <RotateCcw className="size-3.5" aria-hidden="true" />
               </button>
             )}
             <button
               type="button"
               disabled={locked}
-              onClick={() => setEditingOrder((v) => !v)}
-              title={showEditMode ? t("nav.doneEditing") : t("nav.customizeOrder")}
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
-                showEditMode
-                  ? "bg-blue-600 text-white"
-                  : "text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-              }`}
+              onClick={() => setEditingOrder(value => !value)}
+              title={t(showEditMode ? "nav.doneEditing" : "nav.customizeOrder")}
+              aria-label={t(showEditMode ? "nav.doneEditing" : "nav.customizeOrder")}
+              aria-pressed={showEditMode}
+              className={`flex size-6 items-center justify-center rounded-md disabled:opacity-50 ${showEditMode
+                ? "bg-blue-600 text-white"
+                : "text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"}`}
             >
-              {showEditMode ? <Check className="h-3 w-3" /> : <ArrowUpDown className="h-3 w-3" />}
-              <span>{showEditMode ? t("nav.doneEditing") : t("nav.customizeOrder")}</span>
+              {showEditMode ? <Check className="size-3.5" /> : <ArrowUpDown className="size-3.5" />}
             </button>
           </div>
         )}
       </div>
-
-      {!collapsed && (
-        <div className="space-y-1.5 border-b border-slate-200 p-2.5 text-xs dark:border-slate-800">
-          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            <span>{t("nav.workspaces")}</span>
-            <button
-              type="button"
-              disabled={locked}
-              onClick={onAddWorkspace}
-              className="flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-blue-600 hover:bg-blue-500/10 dark:text-blue-400"
-              title={t("nav.addDevice")}
-            >
-              <Plus className="h-3 w-3" />
-              {t("nav.addDevice")}
-            </button>
-          </div>
-          <div className="flex items-center gap-1">
-            <select
-              disabled={locked}
-              value={activeWorkspaceId || ""}
-              onChange={(e) => onSelectWorkspace(e.target.value || null)}
-              className="ui-select ui-select-compact min-w-0 flex-1"
-            >
-              <option value="">{t("nav.globalDefault")}</option>
-              {workspaces.map((ws) => (
-                <option key={ws.id} value={ws.id}>
-                  {ws.name} ({ws.chip})
-                </option>
-              ))}
-            </select>
-            {activeWs && (
-              <>
-                <button
-                  type="button"
-                  disabled={locked}
-                  onClick={() => onEditWorkspace(activeWs)}
-                  className="rounded-md p-1 text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
-                >
-                  <Pencil className="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  disabled={locked}
-                  onClick={() => onDeleteWorkspace(activeWs.id)}
-                  className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
 
       <nav className="flex-1 overflow-y-auto p-2">
         {layout.groupOrder.map((groupId, gIdx) => {

@@ -1,5 +1,7 @@
+pub(crate) mod workspaces;
+pub use workspaces::{workspace_list, workspace_remove, workspace_upsert};
 use crate::adb;
-use crate::state::{app_data_dir, epoch_ms, load_json_or_default, save_json_pretty};
+use crate::state::{app_data_dir, epoch_ms, load_json_or_default};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -109,7 +111,37 @@ pub struct DeviceMetrics {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct WorkspaceTarget {
+    pub label: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSerialBinding {
+    pub vid: u16,
+    pub pid: u16,
+    pub serial_number: String,
+    pub usb_interface: Option<u8>,
+    pub location: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspacePortKind {
+    #[default]
+    Serial,
+    Cdc,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct WorkspaceSerialSlot {
+    pub kind: WorkspacePortKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_coding: Option<crate::serial::SerialLineCoding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<WorkspaceSerialBinding>,
     pub label: String,
     pub port_name: String,
     pub baud_rate: u32,
@@ -122,6 +154,8 @@ pub struct DeviceWorkspace {
     pub name: String,
     pub chip: String,
     pub adb_serial: String,
+    pub adb_targets: Vec<WorkspaceTarget>,
+    pub fel_targets: Vec<WorkspaceTarget>,
     pub workspace_dir: String,
     pub power_profile_id: String,
     pub serial_ports: Vec<WorkspaceSerialSlot>,
@@ -144,8 +178,12 @@ fn workspaces_path() -> Result<PathBuf, String> {
     Ok(app_data_dir()?.join("workspaces.json"))
 }
 
-fn flash_history_path() -> Result<PathBuf, String> {
-    Ok(app_data_dir()?.join("flash_history.json"))
+fn flash_history_path(workspace_id: Option<&str>) -> Result<PathBuf, String> {
+    let directory = app_data_dir()?;
+    Ok(match workspace_id {
+        Some(id) => directory.join(format!("flash_history_{}.json", crate::workspace_window::label(id))),
+        None => directory.join("flash_history.json"),
+    })
 }
 
 fn extract_section<'a>(raw: &'a str, marker: &str, next_markers: &[&str]) -> &'a str {
@@ -848,48 +886,45 @@ pub fn adb_storage_mount(
 }
 
 #[tauri::command]
-pub fn workspace_list() -> Result<Vec<DeviceWorkspace>, String> {
-    let path = workspaces_path()?;
+pub fn flash_history_list(workspace_id: Option<String>) -> Result<Vec<FlashHistoryItem>, String> {
+    let path = flash_history_path(workspace_id.as_deref())?;
     load_json_or_default(&path)
 }
 
-#[tauri::command]
-pub fn workspace_save(workspaces: Vec<DeviceWorkspace>) -> Result<(), String> {
-    let path = workspaces_path()?;
-    save_json_pretty(&path, &workspaces)
+fn change_flash_history(
+    workspace_id: Option<&str>,
+    edit: impl FnOnce(&mut Vec<FlashHistoryItem>),
+) -> Result<(), String> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITES.lock().map_err(|e| e.to_string())?;
+    let path = flash_history_path(workspace_id)?;
+    let mut list = load_json_or_default(&path)?;
+    edit(&mut list);
+    let dir = path.parent().ok_or("Invalid history directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut output = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(output.as_file_mut(), &list).map_err(|e| e.to_string())?;
+    output.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
-pub fn flash_history_list() -> Result<Vec<FlashHistoryItem>, String> {
-    let path = flash_history_path()?;
-    load_json_or_default(&path)
-}
-
-#[tauri::command]
-pub fn flash_history_add(item: FlashHistoryItem) -> Result<(), String> {
-    let path = flash_history_path()?;
-    let mut list: Vec<FlashHistoryItem> = load_json_or_default(&path)?;
-    list.retain(|x| x.id != item.id);
-    list.insert(0, item);
-    if list.len() > 200 {
+pub fn flash_history_add(workspace_id: Option<String>, item: FlashHistoryItem) -> Result<(), String> {
+    change_flash_history(workspace_id.as_deref(), |list| {
+        list.retain(|x| x.id != item.id);
+        list.insert(0, item);
         list.truncate(200);
-    }
-    save_json_pretty(&path, &list)
+    })
 }
 
 #[tauri::command]
-pub fn flash_history_delete(id: String) -> Result<(), String> {
-    let path = flash_history_path()?;
-    let mut list: Vec<FlashHistoryItem> = load_json_or_default(&path)?;
-    list.retain(|x| x.id != id);
-    save_json_pretty(&path, &list)
+pub fn flash_history_delete(workspace_id: Option<String>, id: String) -> Result<(), String> {
+    change_flash_history(workspace_id.as_deref(), |list| list.retain(|x| x.id != id))
 }
 
 #[tauri::command]
-pub fn flash_history_clear() -> Result<(), String> {
-    let path = flash_history_path()?;
-    let empty: Vec<FlashHistoryItem> = Vec::new();
-    save_json_pretty(&path, &empty)
+pub fn flash_history_clear(workspace_id: Option<String>) -> Result<(), String> {
+    change_flash_history(workspace_id.as_deref(), Vec::clear)
 }
 
 #[cfg(test)]

@@ -78,6 +78,7 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
 
 fn connect(
     app: &AppHandle,
+    owner: &str,
     target: &Target,
     cancel: std::sync::Arc<AtomicBool>,
 ) -> Result<Context, String> {
@@ -91,7 +92,7 @@ fn connect(
         None,
         PostAction::Reboot,
     );
-    let mut connector = Flasher::new(OpenixPacker::new(), request, build_flash_logger(app))
+    let mut connector = Flasher::new(OpenixPacker::new(), request, build_flash_logger(app, owner))
         .with_cancel_flag(cancel);
     tauri::async_runtime::block_on(connector.connect_for_readback(target.boot_firmware.as_deref()))
         .map_err(|error| error.to_string())
@@ -252,15 +253,16 @@ fn export_one(
 pub(crate) async fn list(
     app: &AppHandle,
     state: &AppState,
+    owner: &str,
     target: Target,
 ) -> Result<PartitionTable, String> {
-    let busy = state.try_acquire_busy(OPERATION)?;
-    let cancel = state.cancel_partition_read.clone();
-    cancel.store(false, Ordering::SeqCst);
+    let busy = state.acquire_for(owner, OPERATION)?;
+    let cancel = busy.cancel.clone();
+    let owner = owner.to_owned();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
-        let ctx = connect(&app, &target, cancel.clone())?;
+        let ctx = connect(&app, &owner, &target, cancel.clone())?;
         inspect(&ctx, &target, &cancel)
     })
     .await
@@ -270,18 +272,19 @@ pub(crate) async fn list(
 pub(crate) async fn export(
     app: &AppHandle,
     state: &AppState,
+    owner: &str,
     request: ExportRequest,
 ) -> Result<ExportResult, String> {
     if !request.out_dir.is_absolute() || !request.out_dir.is_dir() {
         return Err("请选择已存在的绝对导出目录".into());
     }
-    let busy = state.try_acquire_busy(OPERATION)?;
-    let cancel = state.cancel_partition_read.clone();
-    cancel.store(false, Ordering::SeqCst);
+    let busy = state.acquire_for(owner, OPERATION)?;
+    let cancel = busy.cancel.clone();
+    let owner = owner.to_owned();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
-        let ctx = connect(&app, &request.target, cancel.clone())?;
+        let ctx = connect(&app, &owner, &request.target, cancel.clone())?;
         let table = inspect(&ctx, &request.target, &cancel)?;
         let selected = select_partitions(&table, &request)?;
         let paths = selected
@@ -310,7 +313,7 @@ pub(crate) async fn export(
                         || last_update.elapsed().as_millis() >= 100
                     {
                         last_update = std::time::Instant::now();
-                        let _ = app.emit(
+                        let _ = app.emit_to(owner.as_str(),
                             "partition-read-progress",
                             Progress {
                                 device_id: &table.device_id,
@@ -336,35 +339,33 @@ pub(crate) async fn export(
     .map_err(|error| error.to_string())?
 }
 
-pub(crate) fn cancel(state: &AppState) -> bool {
-    if state.current_busy().as_deref() != Some(OPERATION) {
-        return false;
-    }
-    state.cancel_partition_read.store(true, Ordering::SeqCst);
-    true
+pub(crate) fn cancel(state: &AppState, owner: &str) -> bool {
+    state.cancel_for(owner, &[OPERATION])
 }
 
 #[tauri::command]
 pub(crate) async fn list_device_partitions(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     target: Target,
 ) -> Result<PartitionTable, String> {
-    list(&app, &state, target).await
+    list(&app, &state, window.label(), target).await
 }
 
 #[tauri::command]
 pub(crate) async fn export_device_partitions(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     request: ExportRequest,
 ) -> Result<ExportResult, String> {
-    export(&app, &state, request).await
+    export(&app, &state, window.label(), request).await
 }
 
 #[tauri::command]
-pub(crate) fn cancel_partition_read(state: State<'_, AppState>) -> bool {
-    cancel(&state)
+pub(crate) fn cancel_partition_read(window: tauri::WebviewWindow, state: State<'_, AppState>) -> bool {
+    cancel(&state, window.label())
 }
 
 #[cfg(test)]

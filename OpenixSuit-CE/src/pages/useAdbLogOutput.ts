@@ -15,7 +15,8 @@ interface AdbLogEnded {
 }
 
 export function useAdbLogOutput(
-  onChunk: (id: string, text: string, timestamp: string, stream: AdbLogStream) => void
+  onChunk: (id: string, text: string, timestamp: string, stream: AdbLogStream) => void,
+  ownsSession: (id: string) => boolean,
 ) {
   const sessions = useRef(new Map<string, Record<AdbLogStream, TextDecoder>>());
   const [ready, setReady] = useState(false);
@@ -25,7 +26,7 @@ export function useAdbLogOutput(
     let mounted = true;
     const activeSessions = sessions.current;
     const dataListener = listen<AdbLogData>("adb-log-data", ({ payload }) => {
-      if (!mounted) return;
+      if (!mounted || !ownsSession(payload.session_id)) return;
       let decoders = activeSessions.get(payload.session_id);
       if (!decoders) {
         decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
@@ -56,7 +57,7 @@ export function useAdbLogOutput(
       }
       activeSessions.clear();
     };
-  }, [onChunk]);
+  }, [onChunk, ownsSession]);
 
   return {
     ready,

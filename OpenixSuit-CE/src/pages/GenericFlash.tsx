@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { LogMarkedText } from "../utils/ansi";
@@ -68,10 +68,10 @@ export function GenericFlash({
   };
 
   useEffect(() => {
-    const unlistenProgress = listen<{ partition: string; percent: number }>("flash-progress", (e) => {
+    const unlistenProgress = getCurrentWindow().listen<{ partition: string; percent: number }>("flash-progress", (e) => {
       setProgress({ partition: e.payload.partition, percent: e.payload.percent });
     });
-    const unlistenLog = listen<{ stage: string; level: string; message: string }>(
+    const unlistenLog = getCurrentWindow().listen<{ stage: string; level: string; message: string }>(
       "flash-log",
       (e) => {
         if (!active || !e.payload?.message) return;

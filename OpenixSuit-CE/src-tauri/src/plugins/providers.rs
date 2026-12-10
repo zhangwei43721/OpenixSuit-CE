@@ -15,6 +15,7 @@ static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Session {
+    pub(super) workspace_id: Option<String>,
     pub(super) id: String,
     pub(super) plugin_id: String,
     pub(super) provider: String,
@@ -30,6 +31,7 @@ pub(super) struct Session {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct StartRequest {
+    pub(super) workspace_id: Option<String>,
     pub(super) id: String,
     pub(super) provider: String,
     #[serde(default)]
@@ -59,8 +61,9 @@ fn lock(app: &AppHandle) -> std::sync::MutexGuard<'_, BTreeMap<String, Record>> 
 fn provider_for(
     plugin_id: &str,
     provider_id: &str,
+    workspace: Option<&str>,
 ) -> Result<(super::packages::Installed, Provider), String> {
-    let installed = packages::get(plugin_id)?;
+    let installed = packages::get(plugin_id)?.scoped(workspace);
     if !installed.enabled {
         return Err(format!("插件已停用: {plugin_id}"));
     }
@@ -107,7 +110,7 @@ fn connect_job(
     };
     jobs::start(
         app,
-        RunRequest { id: request.id.clone(), action: action.clone(), inputs: request.inputs.clone(), device: request.device.clone() },
+        RunRequest { workspace_id: request.workspace_id.clone(), id: request.id.clone(), action: action.clone(), inputs: request.inputs.clone(), device: request.device.clone() },
         "provider-connect",
         json!({ "provider": { "id": request.provider, "session_id": session_id, "kind": provider.kind, "operation": "connect" } }),
         Some(session_id.to_string()),
@@ -134,6 +137,13 @@ pub(super) fn list(app: &AppHandle, id: Option<&str>) -> Vec<Session> {
         .filter(|r| id.is_none_or(|id| r.session.plugin_id == id))
         .map(|r| r.session.clone())
         .collect()
+}
+
+pub(super) fn workspace(app: &AppHandle, id: &str) -> Result<Option<String>, String> {
+    lock(app)
+        .get(id)
+        .map(|r| r.session.workspace_id.clone())
+        .ok_or_else(|| format!("Unknown provider session: {id}"))
 }
 
 pub(super) fn active(app: &AppHandle, id: &str) -> bool {
@@ -174,12 +184,22 @@ pub(super) fn on_job_log(app: &AppHandle, session: &str, line: String) {
     };
     emit_session(app, &trigger_data.2);
     if trigger_data.3 {
-        triggers::on_serial_line(app, &trigger_data.0, &trigger_data.1, &line);
+        triggers::on_serial_line(
+            app,
+            &trigger_data.0,
+            &trigger_data.1,
+            &line,
+            trigger_data.2.workspace_id.as_deref(),
+        );
     }
 }
 
 pub(super) fn start(app: &AppHandle, request: StartRequest) -> Result<Session, String> {
-    let (installed, provider) = provider_for(&request.id, &request.provider)?;
+    let (installed, provider) = provider_for(
+        &request.id,
+        &request.provider,
+        request.workspace_id.as_deref(),
+    )?;
     ensure_provider_permission(&installed, &provider)?;
     let session_id = format!(
         "provider-{}-{:08x}",
@@ -187,7 +207,13 @@ pub(super) fn start(app: &AppHandle, request: StartRequest) -> Result<Session, S
         SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
     let device = request.device.clone().filter(|d| !d.trim().is_empty());
+    super::validate_target(
+        app,
+        request.workspace_id.as_deref(),
+        request.device.as_deref(),
+    )?;
     let session = Session {
+        workspace_id: request.workspace_id.clone(),
         id: session_id.clone(),
         plugin_id: request.id.clone(),
         provider: request.provider.clone(),
@@ -378,7 +404,11 @@ pub(super) async fn call(
     if session.status != "connected" {
         return Err(format!("Provider 会话当前状态为 {}", session.status));
     }
-    let (installed, provider) = provider_for(&session.plugin_id, &session.provider)?;
+    let (installed, provider) = provider_for(
+        &session.plugin_id,
+        &session.provider,
+        session.workspace_id.as_deref(),
+    )?;
     ensure_provider_permission(&installed, &provider)?;
     if operation == "connect" {
         return Err("connect 是会话生命周期操作，不能作为 provider_call 调用".into());
@@ -390,6 +420,7 @@ pub(super) async fn call(
     let job = jobs::start(
         app,
         RunRequest {
+            workspace_id: session.workspace_id.clone(),
             id: installed.manifest.id,
             action: action.clone(),
             inputs,

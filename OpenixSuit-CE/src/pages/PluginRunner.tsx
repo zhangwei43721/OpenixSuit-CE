@@ -1,3 +1,4 @@
+import { windowWorkspaceId } from "../workspaceWindow";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -22,7 +23,7 @@ interface JsonDraft {
 }
 
 async function pluginRequest<T>(action: string, args: Record<string, unknown> = {}): Promise<T> {
-  return invoke<T>("plugin_request", { action, args });
+  return invoke<T>("plugin_request", { action, args: { ...args, workspace_id: windowWorkspaceId() } });
 }
 
 function initialValues(fields: PluginField[]): Record<string, unknown> {
@@ -296,7 +297,7 @@ export function PluginRunner({ item, serial, adbDevices, felDevices, onLog }: Pl
       pluginRequest<PluginRun[]>("runs", { id: manifest.id }).catch(() => []),
       pluginRequest<PluginProviderSession[]>("providers", { id: manifest.id }).catch(() => []),
     ]);
-    setRuns(Array.isArray(runList) ? runList.slice(-100).reverse() : []);
+    setRuns(Array.isArray(runList) ? runList.slice(0, 100) : []);
     setSessions(Array.isArray(providerList) ? providerList.slice(-50).reverse() : []);
   }, [manifest.id]);
 
@@ -308,10 +309,10 @@ export function PluginRunner({ item, serial, adbDevices, felDevices, onLog }: Pl
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
     const runListener = listen<PluginRun>("plugin-run-changed", ({ payload }) => {
-      if (payload.plugin_id === manifest.id) setRuns((previous) => [payload, ...previous.filter((run) => run.id !== payload.id)].slice(0, 100));
+      if ((payload.workspace_id ?? null) === windowWorkspaceId() && payload.plugin_id === manifest.id) setRuns((previous) => [payload, ...previous.filter((run) => run.id !== payload.id)].slice(0, 100));
     });
     const providerListener = listen<PluginProviderSession>("plugin-provider-changed", ({ payload }) => {
-      if (payload.plugin_id === manifest.id) setSessions((previous) => [payload, ...previous.filter((session) => session.id !== payload.id)].slice(0, 50));
+      if ((payload.workspace_id ?? null) === windowWorkspaceId() && payload.plugin_id === manifest.id) setSessions((previous) => [payload, ...previous.filter((session) => session.id !== payload.id)].slice(0, 50));
     });
     return () => { runListener.then((unlisten) => unlisten()); providerListener.then((unlisten) => unlisten()); };
   }, [manifest.id]);

@@ -61,7 +61,7 @@ OpenixSuit-CE 是基于 OpenixCLI 修改而来的跨平台桌面工具。感谢�
 <table>
   <tr>
     <td width="50%" valign="top"><strong>实时分屏</strong><br>并排采集串口、USB CDC 和 ADB 命令日志，支持改名、放大和隐藏。<br><a href="OpenixSuit-CE/screenshots/live-logs.webp"><img src="OpenixSuit-CE/screenshots/live-logs.webp" alt="实时分屏截图"></a></td>
-    <td width="50%" valign="top"><strong>历史日志</strong><br>打开和搜索已保存的日志，查看文件位置。<br><a href="OpenixSuit-CE/screenshots/saved-logs.webp"><img src="OpenixSuit-CE/screenshots/saved-logs.webp" alt="历史日志截图"></a></td>
+    <td width="50%" valign="top"><strong>历史日志</strong><br>按工作区、预设或通道查找日志，搜索完整正文并对照多路记录。支持导入、批量删除和目录迁移。<br><a href="OpenixSuit-CE/screenshots/saved-logs.webp"><img src="OpenixSuit-CE/screenshots/saved-logs.webp" alt="历史日志截图"></a></td>
   </tr>
   <tr>
     <td width="50%" valign="top"><strong>串口互转</strong><br>在两个串口间双向转发，按方向查看文本或十六进制数据。<br><a href="OpenixSuit-CE/screenshots/serial-bridge.webp"><img src="OpenixSuit-CE/screenshots/serial-bridge.webp" alt="串口互转截图"></a></td>

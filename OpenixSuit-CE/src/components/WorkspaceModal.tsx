@@ -1,49 +1,54 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { useTranslation } from "react-i18next";
 import { FolderOpen, Plus, Trash2, X } from "lucide-react";
-import { adbDeviceKey, resolveAdbDevice, type AdbDevice } from "./TopBar";
+import { adbDeviceKey, resolveAdbDevice, type AdbDevice, type FelDevice, efexDeviceLabel } from "./TopBar";
 import {
-  DeviceWorkspace,
+  DeviceWorkspace, SerialPortInfo, WorkspaceSerialSlot, WorkspaceTarget,
   PowerProfile,
-  SerialPortInfo,
-  WorkspaceSerialSlot,
 } from "../types/workbench";
 
+import { workspaceAdbSlots } from "../utils/workspaceBindings";
+import { SerialLineFields } from "./SerialLineFields";
+import { ConnectionSelect, WorkspaceConnections } from "./WorkspaceConnections";
+import { findSerialPort, readSerialPortBinding } from "../pages/serialPortBinding";
+
 interface WorkspaceModalProps {
+  felDevices?: FelDevice[];
+  workspaces?: DeviceWorkspace[];
   initial?: DeviceWorkspace | null;
   adbDevices: AdbDevice[];
   onClose: () => void;
-  onSave: (ws: DeviceWorkspace) => Promise<void>;
+  onSave: (ws: DeviceWorkspace, template?: DeviceWorkspace, configure?: boolean) => Promise<void>;
 }
 
 export function WorkspaceModal({
   initial,
-  adbDevices,
+  adbDevices, felDevices = [], workspaces = [],
   onClose,
   onSave,
 }: WorkspaceModalProps) {
+  const { t } = useTranslation();
+  const [error, setError] = useState("");
+  const [workspaceId] = useState(() => initial?.id ?? crypto.randomUUID());
   const [name, setName] = useState(initial?.name || "");
   const [chip, setChip] = useState(initial?.chip || "V861");
-  const [adbSerial, setAdbSerial] = useState(initial?.adb_serial || "");
-  const adbBoundDevice = resolveAdbDevice(adbSerial, adbDevices);
+  const [adbSlots, setAdbSlots] = useState<WorkspaceTarget[]>(initial ? workspaceAdbSlots(initial) : []);
+  const [felSlots, setFelSlots] = useState<WorkspaceTarget[]>(initial?.fel_targets ?? []);
+  const [serialSlots, setSerialSlots] = useState<WorkspaceSerialSlot[]>(initial?.serial_ports ?? []);
+  const [ports, setPorts] = useState<SerialPortInfo[]>([]);
+  const [templateId, setTemplateId] = useState("");
+  const [saving, setSaving] = useState(false);
   const [workspaceDir, setWorkspaceDir] = useState(initial?.workspace_dir || "");
   const [powerProfileId, setPowerProfileId] = useState(initial?.power_profile_id || "");
   const [notes, setNotes] = useState(initial?.notes || "");
-  const [serialPorts, setSerialPorts] = useState<WorkspaceSerialSlot[]>(
-    initial?.serial_ports?.length
-      ? initial.serial_ports
-      : [{ label: "Linux", port_name: "", baud_rate: 115200 }]
-  );
-  const [hostPorts, setHostPorts] = useState<SerialPortInfo[]>([]);
   const [powerProfiles, setPowerProfiles] = useState<PowerProfile[]>([]);
 
   useEffect(() => {
-    invoke<SerialPortInfo[]>("serial_list_ports")
-      .then((res) => setHostPorts(Array.isArray(res) ? res : []))
-      .catch(() => {});
+    invoke<SerialPortInfo[]>("serial_list_ports").then(setPorts).catch((e) => setError(String(e)));
     invoke<PowerProfile[]>("power_list_profiles")
-      .then((res) => setPowerProfiles(Array.isArray(res) ? res : []))
+      .then((res) => setPowerProfiles(res.filter((profile) => (profile.workspace_id ?? null) === (initial?.id || null) || (!!powerProfileId && profile.id === powerProfileId))))
       .catch(() => {});
   }, []);
 
@@ -56,26 +61,44 @@ export function WorkspaceModal({
     }
   };
 
-  const handleSubmit = async () => {
-    if (!name.trim()) return;
-    await onSave({
-      id: initial?.id || `ws-${Date.now()}`,
-      name: name.trim(),
-      chip: chip.trim(),
-      adb_serial: adbBoundDevice ? adbDeviceKey(adbBoundDevice) : adbSerial.trim(),
-      workspace_dir: workspaceDir.trim(),
-      power_profile_id: powerProfileId.trim(),
-      serial_ports: serialPorts.filter((s) => s.port_name.trim() || s.label.trim()),
-      notes: notes.trim(),
-    });
-    onClose();
+  const applyTemplate = (id: string) => {
+    setTemplateId(id);
+    const template = workspaces.find((item) => item.id === id);
+    setChip(template?.chip || "");
+    setNotes(template?.notes || "");
+    setAdbSlots(template ? workspaceAdbSlots(template).map(({ label }) => ({ label, target: "" })) : []);
+    setFelSlots(template?.fel_targets?.map(({ label }) => ({ label, target: "" })) ?? []);
+    setSerialSlots(template?.serial_ports.map(({ label, kind, baud_rate, line_coding }) =>
+      ({ label, kind, baud_rate, line_coding, port_name: "" })) ?? []);
+  };
+  const updateSerial = (index: number, patch: Partial<WorkspaceSerialSlot>) => {
+    setSerialSlots((existing) => existing.map((slot, i) => i === index ? { ...slot, ...patch } : slot));
+  };
+  const handleSubmit = async (configure = false) => {
+    if (!name.trim() || saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      const targets = adbSlots.map((slot) => {
+        const device = resolveAdbDevice(slot.target, adbDevices);
+        return { label: slot.label.trim(), target: device ? adbDeviceKey(device) : slot.target };
+      });
+      await onSave({
+        id: workspaceId,
+        name: name.trim(), chip: chip.trim(), adb_targets: targets, fel_targets: felSlots,
+        adb_serial: targets.find((slot) => slot.target)?.target ?? "",
+        workspace_dir: workspaceDir.trim(), power_profile_id: powerProfileId.trim(),
+        serial_ports: serialSlots, notes: notes.trim(),
+      }, !initial ? workspaces.find((ws) => ws.id === templateId) : undefined, configure);
+      onClose();
+    } catch (reason) { setError(String(reason)); } finally { setSaving(false); }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]">
-      <div className="w-full max-w-lg space-y-3.5 rounded-xl border border-slate-200 bg-white p-5 text-xs shadow-xl dark:border-slate-800 dark:bg-slate-900">
+      <div role="dialog" aria-modal="true" aria-labelledby="workspace-editor-title" className="max-h-full overflow-y-auto w-full max-w-xl space-y-3.5 rounded-xl border border-slate-200 bg-white p-5 text-xs shadow-xl dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center justify-between border-b border-slate-200 pb-2.5 dark:border-slate-800">
-          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <span id="workspace-editor-title" className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             {initial ? "编辑设备工作区" : "添加设备工作区"}
           </span>
           <button onClick={onClose} className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">
@@ -83,6 +106,13 @@ export function WorkspaceModal({
           </button>
         </div>
 
+        {!initial && workspaces.length > 0 && <label className="block text-[11px] text-slate-500">
+          {t("workspaceConnections.template")}
+          <select className="ui-select mt-1 w-full" value={templateId} onChange={(event) => applyTemplate(event.target.value)}>
+            <option value="">{t("workspaceConnections.emptyTemplate")}</option>
+            {workspaces.map((ws) => <option key={ws.id} value={ws.id}>{ws.name}</option>)}
+          </select>
+        </label>}
         <div className="grid grid-cols-2 gap-3">
           <div>
             <div className="mb-1 text-[11px] text-slate-500">设备名称</div>
@@ -103,22 +133,6 @@ export function WorkspaceModal({
             />
           </div>
           <div>
-            <div className="mb-1 text-[11px] text-slate-500">绑定 ADB 设备</div>
-            <select
-              value={adbBoundDevice ? adbDeviceKey(adbBoundDevice) : adbSerial}
-              onChange={(e) => setAdbSerial(e.target.value)}
-              className="ui-select w-full"
-            >
-              <option value="">自动匹配当前在线 ADB</option>
-              {adbSerial && !adbBoundDevice && <option value={adbSerial}>{adbSerial}（不可用）</option>}
-              {adbDevices.map((d) => (
-                <option key={adbDeviceKey(d)} value={adbDeviceKey(d)}>
-                  {d.serial}{d.usb_path ? ` · ${d.usb_path}` : ""} ({d.state})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
             <div className="mb-1 text-[11px] text-slate-500">关联程控电源</div>
             <select
               value={powerProfileId}
@@ -134,6 +148,49 @@ export function WorkspaceModal({
             </select>
           </div>
         </div>
+
+        <WorkspaceConnections title="ADB" slots={adbSlots} onChange={setAdbSlots} choices={adbDevices
+          .filter((d) => resolveAdbDevice(adbDeviceKey(d), adbDevices) === d)
+          .map((d) => ({ value: adbDeviceKey(d), label: [d.serial, d.usb_path, d.state].filter(Boolean).join(" · ") }))}/>
+        <WorkspaceConnections title="FEL/FES" slots={felSlots} onChange={setFelSlots} choices={felDevices
+          .filter((d) => felDevices.filter((item) => item.id === d.id).length === 1)
+          .map((d) => ({ value: d.usb_path || d.id, label: efexDeviceLabel(d) }))}/>
+        <section className="space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold">{t("workspaceConnections.serial")}</h3>
+            <button className="ui-btn-secondary" onClick={() => setSerialSlots((items) => [...items,
+              { label: t("workspaceConnections.port") + " " + (items.length + 1), kind: "serial", port_name: "", baud_rate: 115200 }])}>
+              <Plus size={13}/>{t("workspaceConnections.add")}</button>
+          </div>
+          {serialSlots.map((slot, index) => {
+            const port = findSerialPort(ports, slot.port_name, slot.binding);
+            return <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto] items-center gap-2 rounded-md border border-slate-200 p-2 dark:border-slate-700">
+              <input aria-label={t("workspaceConnections.label")} className="ui-input w-full" value={slot.label}
+                onChange={(event) => updateSerial(index, { label: event.target.value })}/>
+              <ConnectionSelect value={port?.port_name ?? slot.port_name} choices={ports.map((p) =>
+                ({ value: p.port_name, label: [p.port_name, p.product].filter(Boolean).join(" · ") }))}
+                onChange={(value) => {
+                  const selected = ports.find((item) => item.port_name === value);
+                  const binding = readSerialPortBinding(selected);
+                  updateSerial(index, { port_name: binding?.location || value, binding });
+                }}/>
+              <button className="ui-btn-secondary" aria-label={t("common.delete")} title={t("common.delete")}
+                onClick={() => setSerialSlots((items) => items.filter((_, i) => i !== index))}><Trash2 size={13}/></button>
+              <select aria-label={t("workspaceConnections.type")} className="ui-select w-full" value={slot.kind ?? "serial"}
+                onChange={(event) => updateSerial(index, { kind: event.target.value === "cdc" ? "cdc" : "serial" })}>
+                <option value="serial">{t("workspaceConnections.port")}</option><option value="cdc">USB CDC</option>
+              </select>
+              <label className="flex min-w-0 items-center gap-2"><input type="number" min={1} max={4294967295}
+                aria-label={t("workspaceConnections.baud")} className="ui-input w-full min-w-0" value={slot.baud_rate || ""}
+                onChange={(event) => updateSerial(index, { baud_rate: Number(event.target.value) })}/> baud</label>
+              <details className="col-span-3 text-xs">
+                <summary className="mb-1 cursor-pointer">{t("workspaceConnections.lineCoding")}</summary>
+                <SerialLineFields value={slot.line_coding ?? { data_bits: 8, stop_bits: 1, parity: "none", flow_control: "none" }}
+                  onChange={(line_coding) => updateSerial(index, { line_coding })}/>
+              </details>
+            </div>;
+          })}
+        </section>
 
         <div>
           <div className="mb-1 text-[11px] text-slate-500">设备工作区目录</div>
@@ -155,79 +212,6 @@ export function WorkspaceModal({
           </div>
         </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-slate-500">绑定串口列表</span>
-            <button
-              type="button"
-              onClick={() =>
-                setSerialPorts((prev) => [
-                  ...prev,
-                  { label: `UART${prev.length + 1}`, port_name: "", baud_rate: 115200 },
-                ])
-              }
-              className="ui-btn-primary px-2.5 py-1 text-[11px]"
-            >
-              <Plus className="h-3 w-3" />
-              新增串口
-            </button>
-          </div>
-          {serialPorts.map((slot, idx) => (
-            <div key={idx} className="flex items-center gap-2">
-              <input
-                value={slot.label}
-                onChange={(e) =>
-                  setSerialPorts((prev) =>
-                    prev.map((s, i) => (i === idx ? { ...s, label: e.target.value } : s))
-                  )
-                }
-                placeholder="标签 (Linux/RTOS)"
-                className="ui-input w-28"
-              />
-              <select
-                value={slot.port_name}
-                onChange={(e) =>
-                  setSerialPorts((prev) =>
-                    prev.map((s, i) => (i === idx ? { ...s, port_name: e.target.value } : s))
-                  )
-                }
-                className="ui-select flex-1"
-              >
-                <option value="">选择串口...</option>
-                {hostPorts.map((hp) => (
-                  <option key={hp.port_name} value={hp.port_name}>
-                    {hp.port_name} {hp.product ? `(${hp.product})` : ""}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={slot.baud_rate}
-                onChange={(e) =>
-                  setSerialPorts((prev) =>
-                    prev.map((s, i) =>
-                      i === idx ? { ...s, baud_rate: Number(e.target.value) } : s
-                    )
-                  )
-                }
-                className="ui-select w-24"
-              >
-                {[9600, 115200, 460800, 921600, 1500000].map((b) => (
-                  <option key={b} value={b}>
-                    {b}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() => setSerialPorts((prev) => prev.filter((_, i) => i !== idx))}
-                className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
-        </div>
-
         <div>
           <div className="mb-1 text-[11px] text-slate-500">备注</div>
           <input
@@ -238,7 +222,8 @@ export function WorkspaceModal({
           />
         </div>
 
-        <div className="flex justify-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+        {error && <p role="alert" className="ui-alert-err">{error}</p>}
+        <div className="flex flex-wrap justify-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
           <button
             type="button"
             onClick={onClose}
@@ -248,7 +233,16 @@ export function WorkspaceModal({
           </button>
           <button
             type="button"
-            onClick={handleSubmit}
+            disabled={!name.trim() || saving}
+            onClick={() => handleSubmit(true)}
+            className="ui-btn-secondary"
+          >
+            {t("logWorkspace.saveAndConfigure")}
+          </button>
+          <button
+            type="button"
+            disabled={!name.trim() || saving}
+            onClick={() => handleSubmit()}
             className="ui-btn-primary px-4"
           >
             保存工作区

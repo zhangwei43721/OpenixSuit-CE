@@ -1,13 +1,14 @@
+use crate::log_history::{write_record, Record};
 use crate::state::{app_data_dir, epoch_ms, format_compact_utc, load_json_or_default, AppState};
 use regex::{RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tauri::{AppHandle, Emitter, State};
 
 const MAX_CONTEXT_LINES: usize = 1000;
@@ -39,6 +40,10 @@ impl Default for LogCaptureSettings {
             previous_directories: Vec::new(),
         }
     }
+}
+
+pub(crate) fn next_sequence() -> u64 {
+    FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
 struct Rules {
@@ -98,8 +103,11 @@ impl Rules {
 }
 
 struct PolicyState {
+    id: Option<String>,
+    scopes: Mutex<HashMap<String, LogCapturePolicy>>,
     rules: RwLock<Arc<Rules>>,
     save_lock: Mutex<()>,
+    writers: Mutex<Vec<Weak<Mutex<CaptureFile>>>>,
 }
 
 #[derive(Clone)]
@@ -135,13 +143,48 @@ impl LogCapturePolicy {
                 keywords: None,
             }
         });
-        Self::from_rules(rules)
+        let policy = Self::from_rules(rules);
+        // 历史索引也保留已删除工作区的目录。
+        if let Ok(entries) = app_data_dir().and_then(|dir| fs::read_dir(dir).map_err(|e| e.to_string())) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(id) = name.to_str().and_then(|s| s.strip_prefix("log-capture-workspace-")).and_then(|s| s.strip_suffix(".json")).and_then(crate::workspace_window::decode_id) {
+                    let _ = policy.for_workspace(Some(&id));
+                }
+            }
+        }
+        policy
+    }
+
+    fn path(&self) -> Result<PathBuf, String> {
+        match &self.0.id {
+            Some(id) => Ok(app_data_dir()?.join(format!("log-capture-{}.json", crate::workspace_window::label(id)))),
+            None => settings_path(),
+        }
+    }
+
+    pub(crate) fn for_workspace(&self, id: Option<&str>) -> Result<Self, String> {
+        let Some(id) = id else { return Ok(self.clone()); };
+        let mut scopes = self.0.scopes.lock().map_err(|e| e.to_string())?;
+        if let Some(scope) = scopes.get(id) { return Ok(scope.clone()); }
+        let path = app_data_dir()?.join(format!("log-capture-{}.json", crate::workspace_window::label(id)));
+        let settings = if path.exists() { load_json_or_default(&path)? } else { self.snapshot().settings.clone() };
+        let scope = Self::new(Rules::new(settings)?, Some(id.to_owned()));
+        scopes.insert(id.to_owned(), scope.clone());
+        Ok(scope)
     }
 
     fn from_rules(rules: Rules) -> Self {
+        Self::new(rules, None)
+    }
+
+    fn new(rules: Rules, id: Option<String>) -> Self {
         Self(Arc::new(PolicyState {
+            id,
+            scopes: Mutex::new(HashMap::new()),
             rules: RwLock::new(Arc::new(rules)),
             save_lock: Mutex::new(()),
+            writers: Mutex::new(Vec::new()),
         }))
     }
 
@@ -192,7 +235,47 @@ impl LogCapturePolicy {
                 roots.push(root);
             }
         }
+        for scope in self.0.scopes.lock().map_err(|e| e.to_string())?.values() {
+            for root in scope.history_directories()? {
+                if identities.insert(fs::canonicalize(&root).unwrap_or_else(|_| root.clone())) { roots.push(root); }
+            }
+        }
         Ok(roots)
+    }
+
+    fn live_writers(&self) -> Vec<Arc<Mutex<CaptureFile>>> {
+        let mut writers = self.0.writers.lock().unwrap_or_else(|e| e.into_inner());
+        writers.retain(|writer| writer.strong_count() > 0);
+        writers.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    pub(crate) fn active_paths(&self) -> HashSet<PathBuf> {
+        let mut paths = HashSet::new();
+        for writer in self.live_writers() {
+            let writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+            paths.insert(writer.path.clone());
+            if let Some(trigger) = &writer.trigger {
+                paths.insert(trigger.path.clone());
+            }
+        }
+        for scope in self.0.scopes.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            paths.extend(scope.active_paths());
+        }
+        paths
+    }
+
+    pub(crate) fn current_path(&self, original: &str) -> String {
+        for writer in self.live_writers() {
+            let writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if writer.original == Path::new(original) {
+                return writer.path.to_string_lossy().into_owned();
+            }
+        }
+        for scope in self.0.scopes.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            let path = scope.current_path(original);
+            if path != original { return path; }
+        }
+        original.to_owned()
     }
 
     fn save(
@@ -230,7 +313,27 @@ impl LogCapturePolicy {
             let directory = resolve_directory(&rules.settings, default);
             validate_writable_directory(&directory)?;
         }
+        // 注册新写入端和更改目录共用 save_lock。先确保已缓冲的行成功落盘。
+        let moved = rules.settings.directory != current.settings.directory;
+        let writers = if moved {
+            self.live_writers()
+        } else {
+            Vec::new()
+        };
+        let mut guards = writers
+            .iter()
+            .map(|writer| writer.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect::<Vec<_>>();
+        for writer in &mut guards {
+            writer.flush()?;
+        }
         write_settings(path, &rules.settings)?;
+        if moved {
+            let directory = resolve_directory(&rules.settings, default);
+            for writer in &mut guards {
+                writer.rotate(&directory);
+            }
+        }
         let saved = rules.settings.clone();
         // 文件落盘后再让正在采集的会话看到新规则。
         *self
@@ -313,8 +416,8 @@ fn capture_reply(settings: LogCaptureSettings, default: &Path) -> LogCaptureRepl
 }
 
 #[tauri::command]
-pub fn log_capture_get(state: State<'_, AppState>) -> Result<LogCaptureReply, String> {
-    capture_settings(&state.log_capture)
+pub fn log_capture_get(state: State<'_, AppState>, workspace_id: Option<String>) -> Result<LogCaptureReply, String> {
+    capture_settings(&state.log_capture.for_workspace(workspace_id.as_deref())?)
 }
 
 pub(crate) fn capture_settings(policy: &LogCapturePolicy) -> Result<LogCaptureReply, String> {
@@ -328,17 +431,18 @@ pub(crate) fn capture_settings(policy: &LogCapturePolicy) -> Result<LogCaptureRe
 pub async fn log_capture_save(
     app: AppHandle,
     state: State<'_, AppState>,
+    workspace_id: Option<String>,
     settings: LogCaptureSettings,
 ) -> Result<LogCaptureReply, String> {
-    let policy = state.log_capture.clone();
+    let policy = state.log_capture.for_workspace(workspace_id.as_deref())?;
     let reply = tauri::async_runtime::spawn_blocking(move || {
         let default = default_directory()?;
-        let settings = policy.save(&settings_path()?, settings, &default)?;
+        let settings = policy.save(&policy.path()?, settings, &default)?;
         Ok::<_, String>(capture_reply(settings, &default))
     })
     .await
     .map_err(|error| format!("Failed to save log capture settings: {error}"))??;
-    publish_settings(&app, &reply);
+    publish_settings(&app, workspace_id.as_deref(), &reply);
     Ok(reply)
 }
 
@@ -348,9 +452,9 @@ pub(crate) fn patch_capture_settings(
     patch: Map<String, Value>,
 ) -> Result<LogCaptureReply, String> {
     let default = default_directory()?;
-    let saved = policy.save_with(&settings_path()?, &default, |settings| apply_patch(settings, patch))?;
+    let saved = policy.save_with(&policy.path()?, &default, |settings| apply_patch(settings, patch))?;
     let reply = capture_reply(saved, &default);
-    publish_settings(app, &reply);
+    publish_settings(app, policy.0.id.as_deref(), &reply);
     Ok(reply)
 }
 
@@ -367,8 +471,8 @@ fn apply_patch(settings: &LogCaptureSettings, patch: Map<String, Value>) -> Resu
     serde_json::from_value(current).map_err(|error| format!("Invalid log storage settings: {error}"))
 }
 
-fn publish_settings(app: &AppHandle, reply: &LogCaptureReply) {
-    let _ = app.emit_to("main", "log-capture-settings-changed", reply);
+fn publish_settings(app: &AppHandle, id: Option<&str>, reply: &LogCaptureReply) {
+    let _ = app.emit_to(id.map(crate::workspace_window::label).as_deref().unwrap_or("main"), "log-capture-settings-changed", reply);
 }
 
 #[cfg(test)]
@@ -392,11 +496,17 @@ fn log_storage_patch_keeps_other_settings_and_accepts_null_directory() {
 }
 
 struct TriggerFile {
+    path: PathBuf,
     writer: BufWriter<File>,
     end_line: u64,
 }
 
-pub(crate) struct CaptureWriter {
+pub(crate) struct CaptureWriter(Arc<Mutex<CaptureFile>>);
+
+struct CaptureFile {
+    original: PathBuf,
+    record: Option<Record>,
+    continuation_end: Option<u64>,
     path: PathBuf,
     header: Option<String>,
     policy: LogCapturePolicy,
@@ -408,28 +518,86 @@ pub(crate) struct CaptureWriter {
 }
 
 impl CaptureWriter {
+    #[cfg(test)]
     pub(crate) fn new(policy: LogCapturePolicy, path: PathBuf) -> Result<Self, String> {
-        if path.file_name().is_none() {
-            return Err("Missing log file name".to_string());
-        }
-        Ok(Self {
+        Self::build(policy, path, None)
+    }
+
+    pub(crate) fn managed(
+        policy: LogCapturePolicy,
+        path: PathBuf,
+        record: Record,
+    ) -> Result<Self, String> {
+        Self::build(policy, path, Some(record))
+    }
+
+    pub(crate) fn build(
+        policy: LogCapturePolicy,
+        path: PathBuf,
+        record: Option<Record>,
+    ) -> Result<Self, String> {
+        let name = path.file_name().ok_or("Missing log file name")?;
+        let _guard = policy.0.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let actual = if record.is_some() {
+            policy.logs_directory()?.join(name)
+        } else {
+            path.clone()
+        };
+        let writer = Arc::new(Mutex::new(CaptureFile {
+            original: path,
+            path: actual,
+            record,
+            continuation_end: None,
             rules: policy.snapshot(),
-            policy,
-            path,
+            policy: policy.clone(),
             header: None,
             continuous: None,
             trigger: None,
             history: VecDeque::new(),
             next_line: 0,
-        })
+        }));
+        let mut writers = policy.0.writers.lock().unwrap_or_else(|e| e.into_inner());
+        writers.retain(|writer| writer.strong_count() > 0);
+        writers.push(Arc::downgrade(&writer));
+        Ok(Self(writer))
     }
 
-    pub(crate) fn with_header(mut self, header: String) -> Self {
-        self.header = Some(header);
+    pub(crate) fn with_header(self, header: String) -> Self {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).header = Some(header);
         self
     }
 
     pub(crate) fn record_line(&mut self, timestamp: &str, line: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_line(timestamp, line)
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).flush()
+    }
+}
+
+impl CaptureFile {
+    fn rotate(&mut self, directory: &Path) {
+        if self.path.parent() == Some(directory) {
+            return;
+        }
+        self.continuous.take();
+        if let Some(trigger) = self.trigger.take() {
+            self.continuation_end = Some(trigger.end_line);
+        }
+        let stem = self
+            .original
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let seq = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.path = directory.join(format!("{stem}_part_{}_{seq}.log", epoch_ms()));
+    }
+
+    fn record_line(&mut self, timestamp: &str, line: &str) -> Result<(), String> {
         let updated = self.refresh_rules();
         if !self.rules.settings.save_continuous
             && self.rules.keywords.is_none()
@@ -497,6 +665,9 @@ impl CaptureWriter {
             return Ok(());
         }
         if self.continuous.is_none() {
+            if let Some(record) = &self.record {
+                write_record(&self.path, record)?;
+            }
             let file = OpenOptions::new()
                 .append(true)
                 .create(true)
@@ -519,6 +690,11 @@ impl CaptureWriter {
     }
 
     fn write_trigger_line(&mut self, index: u64, formatted: &str, hit: bool) -> Result<(), String> {
+        if let Some(end) = self.continuation_end.take() {
+            if index <= end {
+                self.trigger = Some(self.open_trigger(end)?);
+            }
+        }
         let start = index.saturating_sub(self.rules.settings.before_lines as u64);
         if self
             .trigger
@@ -542,10 +718,7 @@ impl CaptureWriter {
                     first
                 }
                 None => {
-                    self.trigger = Some(TriggerFile {
-                        writer: Self::open_trigger(&self.path)?,
-                        end_line: new_end,
-                    });
+                    self.trigger = Some(self.open_trigger(new_end)?);
                     start
                 }
             };
@@ -575,7 +748,8 @@ impl CaptureWriter {
         Ok(())
     }
 
-    fn open_trigger(path: &Path) -> Result<BufWriter<File>, String> {
+    fn open_trigger(&self, end_line: u64) -> Result<TriggerFile, String> {
+        let path = &self.path;
         let now = epoch_ms();
         let time = format_compact_utc(now / 1000);
         let sequence = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -591,12 +765,23 @@ impl CaptureWriter {
             now % 1000,
             std::process::id()
         ));
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .map(BufWriter::new)
-            .map_err(|error| format!("Failed to create keyword log {}: {error}", path.display()))
+            .map_err(|error| format!("Failed to create keyword log {}: {error}", path.display()))?;
+        if let Some(record) = &self.record {
+            if let Err(error) = write_record(&path, record) {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        }
+        Ok(TriggerFile {
+            path,
+            writer: BufWriter::new(file),
+            end_line,
+        })
     }
 }
 
@@ -691,7 +876,7 @@ mod tests {
             writer.record_line("clock", line).unwrap();
         }
         writer.flush().unwrap();
-        assert!(!writer.path.exists());
+        assert!(!writer.0.lock().unwrap().path.exists());
         assert_eq!(directory.read_triggers(), [stamped(&lines[1..5])]);
     }
 
@@ -803,6 +988,64 @@ mod tests {
             .is_err());
         assert!(!path.exists());
         assert_eq!(policy.snapshot().settings, defaults);
+    }
+
+    #[test]
+    fn directory_change_releases_old_files_and_continues_recording_with_origin() {
+        let original = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let initial = LogCaptureSettings {
+            directory: Some(original.path().to_string_lossy().into_owned()),
+            keywords: vec!["failure".into()],
+            after_lines: 2,
+            ..Default::default()
+        };
+        let policy = LogCapturePolicy::with_settings(initial.clone());
+        let old = original.path().join("serial.log");
+        let info = Record::new(
+            crate::log_history::LogOrigin {
+                channel: Some("sensor".into()),
+                ..Default::default()
+            },
+            "serial",
+            "COM4".into(),
+        );
+        let mut writer = CaptureWriter::managed(policy.clone(), old.clone(), info).unwrap();
+        writer.record_line("t0", "failure").unwrap();
+        let settings_file = original.path().join("settings.json");
+        policy
+            .save(
+                &settings_file,
+                LogCaptureSettings {
+                    directory: Some(next.path().to_string_lossy().into_owned()),
+                    ..initial
+                },
+                original.path(),
+            )
+            .unwrap();
+        assert!(!policy
+            .active_paths()
+            .iter()
+            .any(|p| p.starts_with(original.path())));
+        writer.record_line("t1", "after").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), "[t0] failure\n");
+        let new = policy.current_path(old.to_str().unwrap());
+        assert_eq!(fs::read_to_string(new).unwrap(), "[t1] after\n");
+        assert_eq!(policy.active_paths().len(), 2);
+        let trigger = policy
+            .active_paths()
+            .into_iter()
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("trigger_")
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(trigger).unwrap(), "[t1] after\n");
+        drop(writer);
+        assert!(policy.active_paths().is_empty());
     }
 
     #[test]

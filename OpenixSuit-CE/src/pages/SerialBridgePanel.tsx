@@ -6,10 +6,11 @@ import { listen } from "@tauri-apps/api/event";
 import { ArrowRight, ChevronDown, Play, Settings2, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isAtLogEnd, LogViewport } from "../components/LogViewport";
-import type { LogProfile, LogSessionChange, SerialFormat, SerialLineCoding } from "../types/workbench";
+import type { LogOrigin, LogProfile, LogSessionChange, SerialFormat, SerialLineCoding } from "../types/workbench";
 
 interface BridgePort {
-  sessionId: string;
+  paneId: string;
+  sessionId?: string;
   portName: string;
   restorePortName?: string;
   baudRate: number;
@@ -20,6 +21,7 @@ interface BridgePort {
 
 interface BridgeInfo {
   id: string;
+  origin?: LogOrigin | null;
   first_session_id: string;
   second_session_id: string;
   first_port: string;
@@ -97,9 +99,9 @@ function bridgeSessionPair(first: string, second: string): string {
   return JSON.stringify([first, second]);
 }
 
-function loadRunningBridge(): BridgeEndpoints | null {
+function loadRunningBridge(key: string): BridgeEndpoints | null {
   try {
-    const saved = JSON.parse(localStorage.getItem(BRIDGE_RESTORE_KEY) ?? "null");
+    const saved = JSON.parse(localStorage.getItem(key) ?? "null");
     return typeof saved?.first === "string" && saved.first
       && typeof saved.second === "string" && saved.second && saved.first !== saved.second
       ? { first: saved.first, second: saved.second } : null;
@@ -178,10 +180,10 @@ function parseSettingsPatch(params: unknown): Partial<Omit<BridgeSettingsSnapsho
   return params;
 }
 
-function loadBridgeSelection(): BridgeSelection {
+function loadBridgeSelection(key: string): BridgeSelection {
   const defaults = { first: "", second: "", profileId: "" };
   try {
-    const saved = JSON.parse(localStorage.getItem(BRIDGE_SELECTION_KEY) ?? "null");
+    const saved = JSON.parse(localStorage.getItem(key) ?? "null");
     return {
       first: typeof saved?.first === "string" ? saved.first : "",
       second: typeof saved?.second === "string" ? saved.second : "",
@@ -192,12 +194,12 @@ function loadBridgeSelection(): BridgeSelection {
   }
 }
 
-function loadDisplaySettings(): BridgeDisplaySettings {
+function loadDisplaySettings(key: string): BridgeDisplaySettings {
   const defaults: BridgeDisplaySettings = {
     format: "text", direction: "both", showTimestamps: true, autoScroll: true,
   };
   try {
-    const saved: Partial<BridgeDisplaySettings> | null = JSON.parse(localStorage.getItem(BRIDGE_DISPLAY_KEY) ?? "null");
+    const saved: Partial<BridgeDisplaySettings> | null = JSON.parse(localStorage.getItem(key) ?? "null");
     if (!saved) return defaults;
     return {
       format: saved.format === "hex" ? "hex" : defaults.format,
@@ -256,7 +258,9 @@ const BridgeLogRecord = memo(function BridgeLogRecord({
 });
 
 export function SerialBridgePanel({
+  origin,
   ports,
+  connectEndpoint,
   visible,
   onBridgeError,
   onLog,
@@ -265,6 +269,8 @@ export function SerialBridgePanel({
   settingsRef,
   connectionsRestored = false,
 }: {
+  origin: LogOrigin;
+  connectEndpoint: (paneId: string) => Promise<string>;
   ports: BridgePort[];
   visible: boolean;
   onBridgeError: () => Promise<void>;
@@ -275,7 +281,14 @@ export function SerialBridgePanel({
   connectionsRestored?: boolean;
 }) {
   const { t } = useTranslation();
-  const [selection, setSelection] = useState(loadBridgeSelection);
+  const scope = origin.workspace_id || "";
+  const scopedKey = (key: string) => scope ? `${key}:${scope}` : key;
+  const selectionKey = scopedKey(BRIDGE_SELECTION_KEY);
+  const displayKey = scopedKey(BRIDGE_DISPLAY_KEY);
+  const restoreKey = scopedKey(BRIDGE_RESTORE_KEY);
+  const originRef = useRef(origin);
+  originRef.current = origin;
+  const [selection, setSelection] = useState(() => loadBridgeSelection(selectionKey));
   const [active, setActive] = useState<BridgeInfo | null>(null);
   const [lastBridge, setLastBridge] = useState<BridgeInfo | null>(null);
   const [loadedProfile, setLoadedProfile] = useState<LogProfile | null>(null);
@@ -284,9 +297,9 @@ export function SerialBridgePanel({
   const [error, setError] = useState<string | null>(null);
   const [logPath, setLogPath] = useState("");
   const [rows, setRows] = useState<BridgeRow[]>([]);
-  const [display, setDisplay] = useState(loadDisplaySettings);
+  const [display, setDisplay] = useState(() => loadDisplaySettings(displayKey));
   const [followPaused, setFollowPaused] = useState(false);
-  const [restoreEndpoints, setRestoreEndpoints] = useState(loadRunningBridge);
+  const [restoreEndpoints, setRestoreEndpoints] = useState(() => loadRunningBridge(restoreKey));
   const restoreTargets = useRef<BridgeRestoreTargets | null>(restoreEndpoints ? { endpoints: restoreEndpoints } : null);
   const lastRestoreAttempt = useRef("");
   const pendingRestore = useRef<{ endpoints: BridgeEndpoints; sessions: string } | null>(null);
@@ -301,8 +314,7 @@ export function SerialBridgePanel({
   const configuredProfile = loadedProfile?.id === selection.profileId ? loadedProfile : null;
   const firstPort = active?.first_port ?? restoreEndpoints?.first ?? configuredProfile?.bridge?.first.port_name ?? selection.first;
   const secondPort = active?.second_port ?? restoreEndpoints?.second ?? configuredProfile?.bridge?.second.port_name ?? selection.second;
-  const first = active?.first_session_id ?? findBridgePort(ports, firstPort)?.sessionId;
-  const second = active?.second_session_id ?? findBridgePort(ports, secondPort)?.sessionId;
+
   const waitingForRestore = !active && restoreEndpoints !== null;
   const restoreFirst = restoreEndpoints && findBridgePort(ports, restoreEndpoints.first);
   const restoreSecond = restoreEndpoints && findBridgePort(ports, restoreEndpoints.second);
@@ -316,11 +328,11 @@ export function SerialBridgePanel({
   useImperativeHandle(settingsRef, () => ({
     getProfileBridge(sources) {
       const { active, configuredProfile, selection } = currentSettings.current;
-      if (!active && configuredProfile?.bridge) return configuredProfile.bridge;
+
 
       const endpoint = (side: "first" | "second") => {
         const session = active && portsRef.current.find((port) => port.sessionId === active[`${side}_session_id`]);
-        const selectedPort = active?.[`${side}_port`] ?? selection[side];
+        const selectedPort = active?.[`${side}_port`] ?? configuredProfile?.bridge?.[side].port_name ?? selection[side];
         const port = session || findBridgePort(portsRef.current, selectedPort);
         if (port) {
           return {
@@ -332,6 +344,7 @@ export function SerialBridgePanel({
           const { label, port_name, baud_rate, line_coding } = source;
           return { label, port_name, baud_rate, line_coding };
         }
+        return configuredProfile?.bridge?.[side];
       };
       const first = endpoint("first");
       const second = endpoint("second");
@@ -339,7 +352,10 @@ export function SerialBridgePanel({
     },
     loadProfile(profile) {
       const { active, busy, waitingForRestore } = currentSettings.current;
-      if (active || busy || waitingForRestore) return false;
+      if (active || busy || waitingForRestore) {
+        return !!active && !!profile.bridge && profile.bridge.first.port_name === active.first_port &&
+          profile.bridge.second.port_name === active.second_port;
+      }
       setLoadedProfile(profile.bridge ? profile : null);
       setSelection({
         profileId: profile.bridge ? profile.id : "",
@@ -371,7 +387,7 @@ export function SerialBridgePanel({
       let profile: LogProfile | null = null;
       if (patch.profile_id) {
         const profiles = await invoke<LogProfile[]>("log_profiles_list");
-        profile = profiles.find((entry) => entry.id === patch.profile_id && entry.bridge) ?? null;
+        profile = profiles.find((entry) => entry.id === patch.profile_id && entry.bridge && (!entry.workspace_id || entry.workspace_id === scope)) ?? null;
         if (!profile) throw new Error(`Bridge profile not found: ${patch.profile_id}`);
       }
       ensureStopped();
@@ -396,13 +412,13 @@ export function SerialBridgePanel({
         autoScroll: patch.auto_scroll ?? current.display.autoScroll,
       };
       // 在应答 CLI 前先写入和界面共用的存储，再提交界面状态。
-      const previousDisplay = localStorage.getItem(BRIDGE_DISPLAY_KEY);
-      localStorage.setItem(BRIDGE_DISPLAY_KEY, JSON.stringify(nextDisplay));
+      const previousDisplay = localStorage.getItem(displayKey);
+      localStorage.setItem(displayKey, JSON.stringify(nextDisplay));
       try {
-        if (changeSelection) localStorage.setItem(BRIDGE_SELECTION_KEY, JSON.stringify(nextSelection));
+        if (changeSelection) localStorage.setItem(selectionKey, JSON.stringify(nextSelection));
       } catch (reason) {
-        if (previousDisplay === null) localStorage.removeItem(BRIDGE_DISPLAY_KEY);
-        else localStorage.setItem(BRIDGE_DISPLAY_KEY, previousDisplay);
+        if (previousDisplay === null) localStorage.removeItem(displayKey);
+        else localStorage.setItem(displayKey, previousDisplay);
         throw reason;
       }
       flushSync(() => {
@@ -418,7 +434,7 @@ export function SerialBridgePanel({
   }), []);
 
   useEffect(() => {
-    localStorage.setItem(BRIDGE_SELECTION_KEY, JSON.stringify(selection));
+    localStorage.setItem(selectionKey, JSON.stringify(selection));
   }, [selection]);
 
   useEffect(() => {
@@ -453,7 +469,7 @@ export function SerialBridgePanel({
   }, [onLog, selection.profileId]);
 
   useEffect(() => {
-    localStorage.setItem(BRIDGE_DISPLAY_KEY, JSON.stringify(display));
+    localStorage.setItem(displayKey, JSON.stringify(display));
   }, [display]);
 
   const prepareOutput = useCallback((bridgeId: string) => {
@@ -465,6 +481,8 @@ export function SerialBridgePanel({
   }, []);
 
   const showBridge = useCallback((bridge: BridgeInfo | null) => {
+    const belongsElsewhere = !!bridge && (bridge.origin?.workspace_id || "") !== scope;
+    if (belongsElsewhere) return;
     if (!bridge || endedId.current === bridge.id) {
       setActive(null);
       return;
@@ -490,9 +508,9 @@ export function SerialBridgePanel({
       setSelection((current) => current.profileId || current.first || current.second
         ? current : { ...endpoints, profileId: "" });
       setRestoreEndpoints(endpoints);
-      localStorage.setItem(BRIDGE_RESTORE_KEY, JSON.stringify(endpoints));
+      localStorage.setItem(restoreKey, JSON.stringify(endpoints));
     }
-  }, [prepareOutput]);
+  }, [prepareOutput, scope, restoreKey]);
 
   const clearRunningBridge = useCallback(() => {
     lastRestoreAttempt.current = "";
@@ -500,7 +518,7 @@ export function SerialBridgePanel({
     rememberedBridgeId.current = "";
     restoreTargets.current = null;
     setRestoreEndpoints(null);
-    localStorage.removeItem(BRIDGE_RESTORE_KEY);
+    localStorage.removeItem(restoreKey);
   }, []);
 
   useEffect(() => {
@@ -509,7 +527,7 @@ export function SerialBridgePanel({
     const refresh = async () => {
       const current = ++request;
       try {
-        const bridge = await invoke<BridgeInfo | null>("serial_bridge_status");
+        const bridge = await invoke<BridgeInfo | null>("serial_bridge_status", { workspaceId: scope || null });
         if (mounted && current === request) {
           showBridge(bridge);
           setReady(true);
@@ -519,7 +537,8 @@ export function SerialBridgePanel({
       }
     };
     const dataListener = listen<BridgeData>("serial-bridge-data", ({ payload }) => {
-      if (!mounted || payload.id === endedId.current) return;
+      if (!mounted || payload.id === endedId.current ||
+        (payload.id !== rememberedBridgeId.current && !portsRef.current.some((port) => port.sessionId === payload.from_session_id))) return;
       prepareOutput(payload.id);
       const sender = portsRef.current.find((port) => port.sessionId === payload.from_session_id);
       const receiver = portsRef.current.find((port) => port.sessionId === payload.to_session_id);
@@ -548,7 +567,7 @@ export function SerialBridgePanel({
       setRows((previous) => [...previous.slice(1 - LIVE_ROW_LIMIT), row]);
     });
     const endListener = listen<BridgeEnded>("serial-bridge-ended", ({ payload }) => {
-      if (!mounted) return;
+      if (!mounted || rememberedBridgeId.current !== payload.id) return;
       endedId.current = payload.id;
       setActive((previous) => previous?.id === payload.id ? null : previous);
       if (rememberedBridgeId.current === payload.id && !payload.interrupted) clearRunningBridge();
@@ -563,19 +582,22 @@ export function SerialBridgePanel({
         void refresh();
       }
     });
-    const stopListener = listen("serial-bridge-stopped", () => {
-      if (mounted) clearRunningBridge();
+    const stopListener = listen<string | null>("serial-bridge-stopped", ({ payload }) => {
+      if (mounted && (payload || "") === scope) clearRunningBridge();
     });
     const endpointListener = listen<LogSessionChange>("log-sessions-changed", ({ payload }) => {
       const targets = restoreTargets.current;
       const { kind, session } = payload;
-      if (!mounted || !targets || kind !== "ended" || session.type !== "serial") return;
+      if (!mounted || !targets || (session.origin?.workspace_id || "") !== scope || kind !== "ended" || session.type !== "serial") return;
       if (session.id === targets.firstSessionId || session.id === targets.secondSessionId
         || session.port_name === targets.endpoints.first || session.port_name === targets.endpoints.second) {
         clearRunningBridge();
       }
     });
-    const subscriptions = [dataListener, endListener, changeListener, stopListener, endpointListener];
+    const historyListener = listen("log-history-changed", () => {
+      if (mounted && rememberedBridgeId.current) void refresh();
+    });
+    const subscriptions = [dataListener, endListener, changeListener, stopListener, endpointListener, historyListener];
     void Promise.all(subscriptions)
       .then(() => { if (mounted) return refresh(); })
       .catch((reason) => {
@@ -596,8 +618,8 @@ export function SerialBridgePanel({
     setError(null);
     try {
       const bridge = "profileId" in options
-        ? await invoke<BridgeInfo>("log_profile_bridge_start", options)
-        : await invoke<BridgeInfo>("serial_bridge_start", options);
+        ? await invoke<BridgeInfo>("log_profile_bridge_start", { ...options, origin: originRef.current })
+        : await invoke<BridgeInfo>("serial_bridge_start", { ...options, origin: originRef.current });
       if (endedId.current !== bridge.id) showBridge(bridge);
     } catch (reason) {
       setError(String(reason));
@@ -608,7 +630,7 @@ export function SerialBridgePanel({
 
   useEffect(() => {
     if (!ready || !connectionsRestored || active || busy || !restoreTargets.current
-      || !restoreEndpoints || !restoreFirst || !restoreSecond
+      || !restoreEndpoints || !restoreFirst?.sessionId || !restoreSecond?.sessionId
       || restoreFirst.sessionId === restoreSecond.sessionId) return;
     const sessions = bridgeSessionPair(restoreFirst.sessionId, restoreSecond.sessionId);
     if (lastRestoreAttempt.current === sessions) return;
@@ -624,7 +646,7 @@ export function SerialBridgePanel({
     setBusy(true);
     setError(null);
     try {
-      await invoke("serial_bridge_stop");
+      if (active) await invoke("serial_bridge_stop", { workspaceId: scope || null });
       clearRunningBridge();
       setActive((previous) => previous?.id === active?.id ? null : previous);
     } catch (reason) {
@@ -634,16 +656,45 @@ export function SerialBridgePanel({
     }
   };
 
-  const hasConnectedPair = !!first && !!second && first !== second;
-  const canStart = ready && !busy && (selection.profileId ? !!configuredProfile : hasConnectedPair);
+  const firstEndpoint = findBridgePort(ports, firstPort);
+  const secondEndpoint = findBridgePort(ports, secondPort);
+  const hasPair = !!firstEndpoint && !!secondEndpoint && firstEndpoint.portName !== secondEndpoint.portName;
+  const canStart = ready && !busy && (hasPair || !!configuredProfile?.bridge);
+  const startSelected = async () => {
+    if (!firstEndpoint || !secondEndpoint) {
+      if (configuredProfile) await startBridge({ profileId: configuredProfile.id });
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    const opened: string[] = [];
+    const connect = async (port: BridgePort) => {
+      if (port.sessionId) return port.sessionId;
+      const session = await connectEndpoint(port.paneId);
+      opened.push(session);
+      return session;
+    };
+    try {
+      const firstSessionId = await connect(firstEndpoint);
+      const secondSessionId = await connect(secondEndpoint);
+      const bridge = await invoke<BridgeInfo>("serial_bridge_start", { firstSessionId, secondSessionId, origin: originRef.current });
+      if (endedId.current !== bridge.id) showBridge(bridge);
+    } catch (reason) {
+      const failed = await Promise.allSettled(opened.map((sessionId) => invoke("log_session_stop", { sessionId })));
+      const errors = failed.flatMap((item) => item.status === "rejected" ? [String(item.reason)] : []);
+      setError([String(reason), ...errors].join("\n"));
+    } finally {
+      setBusy(false);
+    }
+  };
   const endpointSettingsLocked = busy || active !== null || waitingForRestore;
   const missingRestorePorts = waitingForRestore ? [
     restoreFirst ? null : restoreEndpoints.first,
     restoreSecond ? null : restoreEndpoints.second,
   ].filter(Boolean).join(", ") : "";
   const endpoints = [
-    { key: "first", value: firstPort, other: secondPort, sessionId: first },
-    { key: "second", value: secondPort, other: firstPort, sessionId: second },
+    { key: "first", value: firstPort, other: secondPort },
+    { key: "second", value: secondPort, other: firstPort },
   ] as const;
   const selectedDirection = display.direction === "firstToSecond" ? lastBridge?.first_session_id
     : display.direction === "secondToFirst" ? lastBridge?.second_session_id : undefined;
@@ -653,6 +704,7 @@ export function SerialBridgePanel({
     setFollowPaused(false);
   };
 
+  if (!visible && !settingsHost && !rows.length) return null;
   const settings = settingsHost && createPortal(
     <section className="border-t border-slate-200 dark:border-slate-800">
       <div className="space-y-3 p-4">
@@ -675,12 +727,11 @@ export function SerialBridgePanel({
           </div>
         )}
         <div className="grid gap-3 sm:grid-cols-2">
-          {endpoints.map(({ key, value, other, sessionId }) => {
-            const port = ports.find((candidate) => candidate.sessionId === sessionId);
+          {endpoints.map(({ key, value, other }) => {
+            const port = findBridgePort(ports, value);
             const configuredEndpoint = active || waitingForRestore ? null : configuredProfile?.bridge?.[key];
-            const details = configuredEndpoint
-              ? lineSummary(configuredEndpoint.baud_rate, configuredEndpoint.line_coding)
-              : port && lineSummary(port.baudRate, port.lineCoding);
+            const details = port ? lineSummary(port.baudRate, port.lineCoding)
+              : configuredEndpoint && lineSummary(configuredEndpoint.baud_rate, configuredEndpoint.line_coding);
             return (
               <label key={key} className="flex min-w-0 flex-col gap-1.5 text-xs">
                 <span>{t(`multiLog.bridge.${key}`)}</span>
@@ -701,7 +752,7 @@ export function SerialBridgePanel({
                   >
                     <option value="">{t("multiLog.bridge.selectPort")}</option>
                     {ports.map((candidate) => (
-                      <option key={candidate.sessionId} value={bridgePortKey(candidate)} disabled={bridgePortKey(candidate) === other}>
+                      <option key={candidate.paneId} value={bridgePortKey(candidate)} disabled={bridgePortKey(candidate) === other}>
                         {portDisplayName(candidate, candidate.portName)}
                       </option>
                     ))}
@@ -790,10 +841,7 @@ export function SerialBridgePanel({
             {t(active ? "multiLog.bridge.stop" : "multiLog.bridge.cancelRestore")}
           </button>
         ) : (
-          <button type="button" onClick={() => {
-            if (configuredProfile) void startBridge({ profileId: configuredProfile.id });
-            else if (first && second) void startBridge({ firstSessionId: first, secondSessionId: second });
-          }} disabled={!canStart} className="ui-btn-primary py-1">
+          <button type="button" onClick={() => void startSelected()} disabled={!canStart} className="ui-btn-primary py-1">
             <Play className="h-3.5 w-3.5" />
             {t("multiLog.bridge.start")}
           </button>

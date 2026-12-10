@@ -1,3 +1,4 @@
+import { workspaceKey } from "../workspaceWindow";
 import { useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -41,7 +42,7 @@ function validationError(settings: BootCheckSettings) {
 
 function loadSettings(): BootCheckSettings {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
+    const value: unknown = JSON.parse(localStorage.getItem(workspaceKey(STORAGE_KEY)) ?? "null");
     if (!value || typeof value !== "object") return DEFAULT_SETTINGS;
     const { enabled, adbTarget, expectedSlot, executablePath, expectedSha256 } =
       value as Partial<BootCheckSettings>;
@@ -57,7 +58,7 @@ function loadSettings(): BootCheckSettings {
   }
 }
 
-export function useBootCheckSettings() {
+export function useBootCheckSettings(targets: { label: string; target: string }[]) {
   const [saved, setSaved] = useState(loadSettings);
   const [draft, setDraft] = useState(saved);
   const [feedback, setFeedback] = useState<{ key: string; error?: boolean } | null>(null);
@@ -65,7 +66,7 @@ export function useBootCheckSettings() {
     saved.expectedSlot !== draft.expectedSlot || saved.executablePath !== draft.executablePath ||
     saved.expectedSha256 !== draft.expectedSha256;
 
-  const request: BootCheckRequest | null = saved.enabled ? {
+  const request: BootCheckRequest | null = saved.enabled && targets.some(slot => slot.target === saved.adbTarget) ? {
     adbTarget: saved.adbTarget,
     expectedSlot: saved.expectedSlot || null,
     programCheck: saved.executablePath ? {
@@ -92,7 +93,7 @@ export function useBootCheckSettings() {
       return;
     }
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      localStorage.setItem(workspaceKey(STORAGE_KEY), JSON.stringify(next));
       setSaved(next);
       setDraft(next);
       setFeedback({ key: "flash.bootSetup.saved" });
@@ -106,7 +107,7 @@ export function useBootCheckSettings() {
     setFeedback(null);
   }
 
-  return { request, draft, dirty, feedback, update, save, discard };
+  return { targets, request, draft, dirty, feedback, update, save, discard };
 }
 
 export function BootCheckSettingsPanel({ settings, afterPoweroff, disabled }: {
@@ -143,7 +144,7 @@ export function BootCheckSettingsPanel({ settings, afterPoweroff, disabled }: {
             <div className="space-y-2">
               <label className="block space-y-1">
                 <span>{t("flash.adbTarget")}</span>
-                <input className="ui-input w-full" value={draft.adbTarget} onChange={(e) => update({ adbTarget: e.target.value })} placeholder="adb-usb:usb:1-3#20080411" />
+                <select className="ui-select w-full" value={draft.adbTarget} onChange={(e) => update({ adbTarget: e.target.value })}><option value="">—</option>{settings.targets.map(slot => <option key={slot.target} value={slot.target}>{slot.label || slot.target}</option>)}</select>
               </label>
               <label className="flex flex-wrap items-center justify-between gap-2">
                 <span>{t("flash.expectedSlot")}</span>

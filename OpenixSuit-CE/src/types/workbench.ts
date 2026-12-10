@@ -11,6 +11,7 @@ export interface SerialPortInfo {
 }
 
 export interface SerialSessionInfo {
+  origin?: { workspace_id?: string | null };
   id: string;
   port_name: string;
   baud_rate: number;
@@ -43,6 +44,7 @@ export interface SerialLogEntry {
 }
 
 export interface PowerProfile {
+  workspace_id?: string | null;
   draft?: boolean;
   id: string;
   name: string;
@@ -81,6 +83,7 @@ export interface TriggerAction {
 }
 
 export interface TriggerRule {
+  workspace_id?: string | null;
   draft?: boolean;
   id: string;
   name: string;
@@ -94,6 +97,7 @@ export interface TriggerRule {
 }
 
 export interface IncidentReport {
+  workspace_id?: string | null;
   id: string;
   rule_id: string;
   rule_name: string;
@@ -196,7 +200,15 @@ export interface DeviceMetrics {
   timestamp_ms: number;
 }
 
+export interface WorkspaceTarget {
+  label: string;
+  target: string;
+}
+
 export interface WorkspaceSerialSlot {
+  kind?: "serial" | "cdc";
+  binding?: import("../pages/serialPortBinding").SerialPortBinding;
+  line_coding?: SerialLineCoding;
   label: string;
   port_name: string;
   baud_rate: number;
@@ -220,7 +232,17 @@ export type LogProfileSource =
   | ({ type: "serial"; serial_options?: SerialViewOptions; highlight_rules?: import("../utils/logHighlight").LogHighlightRule[]; level_colors?: boolean } & SerialProfileEndpoint)
   | { type: "adb"; label: string; serial: string; command: string; highlight_rules?: import("../utils/logHighlight").LogHighlightRule[]; level_colors?: boolean };
 
+export interface LogOrigin {
+  workspace_id?: string | null;
+  workspace_name?: string | null;
+  profile_id?: string | null;
+  profile_name?: string | null;
+  channel?: string | null;
+  channel_id?: string | null;
+}
+
 export interface LogProfile {
+  workspace_id?: string | null;
   id: string;
   name: string;
   notes?: string;
@@ -231,7 +253,7 @@ export interface LogProfile {
   } | null;
 }
 
-export type LogSession = { id: string; label?: string | null; log_path: string } & (
+export type LogSession = { origin?: LogOrigin | null; id: string; label?: string | null; log_path: string } & (
   | {
       type: "serial";
       port_name: string;
@@ -254,6 +276,8 @@ export interface DeviceWorkspace {
   name: string;
   chip: string;
   adb_serial: string;
+  adb_targets?: WorkspaceTarget[];
+  fel_targets?: WorkspaceTarget[];
   workspace_dir: string;
   power_profile_id: string;
   serial_ports: WorkspaceSerialSlot[];
