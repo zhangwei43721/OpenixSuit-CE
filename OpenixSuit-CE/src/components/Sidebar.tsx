@@ -164,58 +164,58 @@ export function Sidebar({
   }, [layout]);
 
   const itemMeta = useMemo<
-    Record<Exclude<CoreTabKey, "settings">, { label: string; icon: React.ReactNode; defaultGroup: GroupId }>
+    Record<Exclude<CoreTabKey, "settings">, { label: string; shortLabel: string; icon: React.ReactNode }>
   >(
     () => ({
       firmware: {
         label: t("nav.flash"),
+        shortLabel: t("nav.short.flash"),
         icon: <Download className="h-4 w-4 shrink-0" />,
-        defaultGroup: "firmware",
       },
       debugger: {
         label: t("nav.debugger"),
+        shortLabel: t("nav.short.debugger"),
         icon: <Terminal className="h-4 w-4 shrink-0" />,
-        defaultGroup: "firmware",
       },
       gpio: {
         label: t("nav.gpio"),
+        shortLabel: t("nav.short.gpio"),
         icon: <Cpu className="h-4 w-4 shrink-0" />,
-        defaultGroup: "firmware",
       },
       monitor: {
         label: t("nav.monitor"),
+        shortLabel: t("nav.short.monitor"),
         icon: <Activity className="h-4 w-4 shrink-0" />,
-        defaultGroup: "debug",
       },
       serial: {
         label: t("nav.serial"),
+        shortLabel: t("nav.short.serial"),
         icon: <Cable className="h-4 w-4 shrink-0" />,
-        defaultGroup: "debug",
       },
       "adb-term": {
         label: t("nav.adbTerm"),
+        shortLabel: t("nav.short.adbTerm"),
         icon: <SquareTerminal className="h-4 w-4 shrink-0" />,
-        defaultGroup: "debug",
       },
       adb: {
         label: t("nav.adb"),
+        shortLabel: t("nav.short.adb"),
         icon: <FolderSync className="h-4 w-4 shrink-0" />,
-        defaultGroup: "debug",
       },
       screen: {
         label: t("nav.screen"),
+        shortLabel: t("nav.short.screen"),
         icon: <Smartphone className="h-4 w-4 shrink-0" />,
-        defaultGroup: "debug",
       },
       automation: {
         label: t("nav.automation"),
+        shortLabel: t("nav.short.automation"),
         icon: <Zap className="h-4 w-4 shrink-0" />,
-        defaultGroup: "automation",
       },
       ai: {
         label: t("nav.ai"),
+        shortLabel: t("nav.short.ai"),
         icon: <Bot className="h-4 w-4 shrink-0" />,
-        defaultGroup: "automation",
       },
     }),
     [t]
@@ -282,22 +282,33 @@ export function Sidebar({
     });
   };
 
+  const itemLayout = collapsed ? "sidebar-compact-item" : "gap-2 px-2.5 text-left text-sm";
+  const activeItem = collapsed ? "" : "bg-blue-600 text-white shadow-sm";
+  const groupSeparator = `border-t border-slate-200 dark:border-slate-800 ${
+    collapsed ? "mt-2 pt-2" : "mt-2.5 pt-2.5"
+  }`;
+
   return (
     <aside
-      style={{ width: collapsed ? 60 : 226 }}
-      className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 transition-all dark:border-slate-800 dark:bg-slate-900"
+      style={{ width: collapsed ? 80 : 226 }}
+      className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 transition-[width] motion-reduce:transition-none dark:border-slate-800 dark:bg-slate-900"
     >
-      <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-slate-200 px-1 dark:border-slate-800">
+      <div className={`flex h-10 shrink-0 items-center gap-1 border-b border-slate-200 px-1 dark:border-slate-800 ${
+        collapsed ? "justify-center" : "justify-between"
+      }`}>
         <button
           type="button"
           disabled={locked}
           onClick={onToggleCollapse}
+          aria-expanded={!collapsed}
           aria-label={t(collapsed ? "nav.expand" : "nav.collapse")}
           title={t(collapsed ? "nav.expand" : "nav.collapse")}
-          className="flex h-6 shrink-0 items-center gap-1 rounded-md px-1 text-xs text-slate-500 hover:bg-slate-200 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
+          className={`flex h-6 shrink-0 items-center gap-1 rounded-md px-1 text-xs text-slate-500 hover:bg-slate-200 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 ${
+            collapsed ? "w-7 justify-center" : ""
+          }`}
         >
-          {collapsed ? <ChevronRight className="size-4" /> : <ChevronLeft className="size-4" />}
-          {!collapsed && <span>{t("nav.collapse")}</span>}
+          {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronLeft className="size-4" />}
+          {!collapsed && <span className="whitespace-nowrap">{t("nav.collapse")}</span>}
         </button>
 
         {!collapsed && (
@@ -331,7 +342,7 @@ export function Sidebar({
         )}
       </div>
 
-      <nav className="flex-1 overflow-y-auto p-2">
+      <nav className={`flex-1 overflow-x-hidden overflow-y-auto ${collapsed ? "px-1 py-2 [scrollbar-width:thin]" : "p-2"}`}>
         {layout.groupOrder.map((groupId, gIdx) => {
           const visibleKeys = layout.itemOrder[groupId].filter(
             (k) => !layout.uncommonItems.includes(k)
@@ -343,9 +354,7 @@ export function Sidebar({
             <div
               key={groupId}
               data-sidebar-group={groupId}
-              className={
-                gIdx > 0 ? "mt-2.5 border-t border-slate-200 pt-2.5 dark:border-slate-800" : ""
-              }
+              className={gIdx > 0 ? groupSeparator : ""}
             >
               {!collapsed && (
                 <div className="mb-1 flex items-center justify-between px-2">
@@ -396,23 +405,25 @@ export function Sidebar({
                         <button
                           disabled={locked}
                           title={collapsed ? meta.label : undefined}
+                          aria-label={collapsed ? meta.label : undefined}
+                          aria-current={!showEditMode && activeTab === key ? "page" : undefined}
                           onPointerDown={(event) =>
                             startDrag(event, "[data-sidebar-item]", (target) =>
                               dropItem(groupId, key, target.dataset.sidebarItemKey as CoreTabKey)
                             )
                           }
                           onClick={() => !showEditMode && onSelect(key)}
-                          className={`flex min-w-0 flex-1 select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition disabled:opacity-50 ${
+                          className={`flex min-w-0 flex-1 select-none items-center rounded-lg py-1.5 transition disabled:opacity-50 ${itemLayout} ${
                             showEditMode
                               ? "cursor-grab touch-none text-slate-700 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
                               : activeTab === key
-                              ? "bg-blue-600 text-white shadow-sm"
+                              ? activeItem
                               : "text-slate-700 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
                           }`}
                         >
                           {showEditMode && <GripVertical className="h-3.5 w-3.5 shrink-0 opacity-60" />}
-                          {meta.icon}
-                          {!collapsed && <span className="truncate">{meta.label}</span>}
+                          {!collapsed && meta.icon}
+                          <span className="truncate">{collapsed ? meta.shortLabel : meta.label}</span>
                         </button>
 
                         {showEditMode && (
@@ -440,7 +451,7 @@ export function Sidebar({
         })}
 
         {layout.uncommonItems.length > 0 && (
-          <div className="mt-2.5 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+          <div className={groupSeparator}>
             {!collapsed && (
               <button
                 type="button"
@@ -475,23 +486,25 @@ export function Sidebar({
                       <button
                         disabled={locked}
                         title={collapsed ? meta.label : undefined}
+                        aria-label={collapsed ? meta.label : undefined}
+                        aria-current={!showEditMode && activeTab === key ? "page" : undefined}
                         onPointerDown={(event) =>
                           startDrag(event, "[data-sidebar-item]", (target) =>
                             dropItem("uncommon", key, target.dataset.sidebarItemKey as CoreTabKey)
                           )
                         }
                         onClick={() => !showEditMode && onSelect(key)}
-                        className={`flex min-w-0 flex-1 select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition disabled:opacity-50 ${
+                        className={`flex min-w-0 flex-1 select-none items-center rounded-lg py-1.5 transition disabled:opacity-50 ${itemLayout} ${
                           showEditMode
                             ? "cursor-grab touch-none text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
                             : activeTab === key
-                            ? "bg-blue-600 text-white shadow-sm"
+                            ? activeItem
                             : "text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
                         }`}
                       >
                         {showEditMode && <GripVertical className="h-3.5 w-3.5 shrink-0 opacity-60" />}
-                        {meta.icon}
-                        {!collapsed && <span className="truncate">{meta.label}</span>}
+                        {!collapsed && meta.icon}
+                        <span className="truncate">{collapsed ? meta.shortLabel : meta.label}</span>
                       </button>
 
                       {showEditMode && (
@@ -513,7 +526,7 @@ export function Sidebar({
         )}
 
         {extensionTabs.length > 0 && (
-          <div className="mt-2.5 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+          <div className={groupSeparator}>
             {!collapsed && (
               <button
                 type="button"
@@ -541,15 +554,18 @@ export function Sidebar({
                     key={ext.key}
                     disabled={locked}
                     title={collapsed ? ext.label : ext.plugin.manifest.name}
+                    aria-current={activeTab === ext.key ? "page" : undefined}
                     onClick={() => onSelect(ext.key)}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition disabled:opacity-50 ${
+                    className={`flex w-full items-center rounded-lg py-1.5 transition disabled:opacity-50 ${itemLayout} ${
                       activeTab === ext.key
-                        ? "bg-blue-600 text-white shadow-sm"
+                        ? activeItem
                         : "text-slate-700 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
                     }`}
                   >
-                    <ExtensionIcon icon={ext.icon} className="h-4 w-4 shrink-0" />
-                    {!collapsed && <span className="truncate">{ext.label}</span>}
+                    {!collapsed && <ExtensionIcon icon={ext.icon} className="h-4 w-4 shrink-0" />}
+                    <span className={collapsed ? "line-clamp-2 min-w-0 [overflow-wrap:anywhere]" : "truncate"}>
+                      {ext.label}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -558,19 +574,21 @@ export function Sidebar({
         )}
       </nav>
 
-      <div className="border-t border-slate-200 p-2 dark:border-slate-800">
+      <div className={`border-t border-slate-200 dark:border-slate-800 ${collapsed ? "px-1 py-2" : "p-2"}`}>
         <button
           disabled={locked}
           title={collapsed ? t("nav.settings") : undefined}
+          aria-label={collapsed ? t("nav.settings") : undefined}
+          aria-current={activeTab === "settings" ? "page" : undefined}
           onClick={() => onSelect("settings")}
-          className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition disabled:opacity-50 ${
+          className={`flex w-full items-center rounded-lg py-2 transition disabled:opacity-50 ${itemLayout} ${
             activeTab === "settings"
-              ? "bg-blue-600 text-white shadow-sm"
+              ? activeItem
               : "text-slate-700 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
           }`}
         >
-          <Settings className="h-4 w-4 shrink-0" />
-          {!collapsed && <span className="truncate">{t("nav.settings")}</span>}
+          {!collapsed && <Settings className="h-4 w-4 shrink-0" />}
+          <span className="truncate">{t(collapsed ? "nav.short.settings" : "nav.settings")}</span>
         </button>
       </div>
     </aside>

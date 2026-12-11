@@ -173,7 +173,20 @@
     "extensions": "Extensions",
     "plugins": "Plugins",
     "driver": "Driver & Setup",
-    "settings": "Settings"
+    "settings": "Settings",
+    "short": {
+      "monitor": "Monitor",
+      "serial": "Logs",
+      "adbTerm": "Terminal",
+      "adb": "Files",
+      "screen": "Screen",
+      "flash": "Flash",
+      "debugger": "EFEL",
+      "gpio": "GPIO",
+      "automation": "Events",
+      "ai": "AI",
+      "settings": "Settings"
+    }
   },
   "monitorChart": {
     "total": "Total CPU",

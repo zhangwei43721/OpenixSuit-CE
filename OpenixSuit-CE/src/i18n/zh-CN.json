@@ -173,7 +173,20 @@
     "extensions": "项目拓展",
     "plugins": "扩展插件",
     "driver": "驱动与环境助手",
-    "settings": "系统设置"
+    "settings": "系统设置",
+    "short": {
+      "monitor": "监控",
+      "serial": "日志",
+      "adbTerm": "终端",
+      "adb": "文件",
+      "screen": "投屏",
+      "flash": "固件",
+      "debugger": "EFEL",
+      "gpio": "GPIO",
+      "automation": "事件/电源",
+      "ai": "AI 协同",
+      "settings": "设置"
+    }
   },
   "monitorChart": {
     "total": "CPU 总占用",
