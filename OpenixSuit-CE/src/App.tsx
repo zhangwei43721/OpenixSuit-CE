@@ -501,6 +501,7 @@ export default function App() {
           {workspacesLoaded && (!activeWorkspaceId || activeWorkspace) && (
             <div className={activeTab === "serial" ? "h-full" : "hidden"}>
               <SerialPage
+                visible={activeTab === "serial"}
                 activeWorkspace={activeWorkspace}
                 workspaces={workspaceList}
                 adbDevices={adbDevices}

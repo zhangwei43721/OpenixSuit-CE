@@ -1,5 +1,5 @@
 import { createAnsiSequenceParser, createColorPalette, type Color, type ColorName, type ParseToken } from "ansi-sequence-parser";
-import React, { memo, useMemo, type CSSProperties } from "react";
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useLogColorRules, useLogColorSettings } from "../store/logColors";
 import {
   createLogHighlighter,
@@ -215,9 +215,13 @@ export const LogMarkedText = memo(function LogMarkedText({ text }: { text: strin
   );
 });
 
-export interface AnsiTextProps {
+interface LogDisplayLine {
+  sequence: number;
   text: string;
-  firstSequence?: number;
+  ts: string;
+}
+
+interface AnsiDisplayOptions {
   showTimestamps?: boolean;
   ansiEnabled?: boolean;
   searchQuery?: string;
@@ -228,9 +232,154 @@ export interface AnsiTextProps {
   className?: string;
 }
 
+type AnsiTextProps = AnsiDisplayOptions & (
+  | { text: string; firstSequence?: number; bufferedLines?: never }
+  | { bufferedLines: readonly LogDisplayLine[]; text?: never; firstSequence?: never }
+);
+
+interface AnsiRowProps {
+  sequence: number;
+  text?: string;
+  timestamp?: string;
+  parsed?: AnsiLine;
+  options: {
+    showTimestamps: boolean;
+    caseSensitive: boolean;
+    needle: string;
+    highlightLine: HighlightLine;
+    levelFormat: LogLevelFormat | undefined;
+  };
+}
+
+function sameColor(first: Color | null, second: Color | null): boolean {
+  if (first === second) return true;
+  if (!first || !second || first.type !== second.type) return false;
+  if (first.type === "named" && second.type === "named") return first.name === second.name;
+  return palette.value(first) === palette.value(second);
+}
+
+function sameAnsiLine(first?: AnsiLine, second?: AnsiLine): boolean {
+  if (first === second) return true;
+  if (!first || !second || first.plain !== second.plain || first.segments.length !== second.segments.length) return false;
+  return first.segments.every((segment, index) => {
+    const other = second.segments[index];
+    return segment.value === other.value && sameColor(segment.foreground, other.foreground)
+      && sameColor(segment.background, other.background) && segment.decorations.size === other.decorations.size
+      && [...segment.decorations].every((decoration) => other.decorations.has(decoration));
+  });
+}
+
+const AnsiRow = memo(function AnsiRow({ sequence, text, timestamp, parsed, options }: AnsiRowProps) {
+  const { showTimestamps, caseSensitive, needle, highlightLine, levelFormat } = options;
+  const plain = parsed?.plain ?? (timestamp === undefined ? text ?? "" : `[${timestamp}] ${text}`);
+  if (needle) {
+    const body = showTimestamps ? plain.replace(TIMESTAMP_PREFIX_RE, "") : plain;
+    if (!(caseSensitive ? body : body.toLowerCase()).includes(needle)) return null;
+  }
+  return (
+    <div data-log-line={sequence} className="min-h-[1.25rem]">
+      {renderLine(parsed ?? { plain, segments: [plainSegment(plain)] }, showTimestamps, highlightLine, levelFormat)}
+    </div>
+  );
+}, (previous, next) => previous.sequence === next.sequence && previous.options === next.options
+  && previous.text === next.text && previous.timestamp === next.timestamp && sameAnsiLine(previous.parsed, next.parsed));
+
+const LOG_ROWS_PER_BLOCK = 128;
+const REVEAL_LOG_BLOCK = "openix-reveal-log-block";
+
+export function scrollToLiveLogLine(viewport: HTMLDivElement, sequence: number) {
+  const selector = `[data-log-line="${sequence}"]`;
+  const row = viewport.querySelector(selector);
+  if (!row) {
+    const block = viewport.querySelector(`[data-log-block="${Math.floor(sequence / LOG_ROWS_PER_BLOCK)}"]`);
+    if (!block) return;
+    block.dispatchEvent(new CustomEvent(REVEAL_LOG_BLOCK, { detail: sequence }));
+    return;
+  }
+  row.scrollIntoView({ block: "center" });
+}
+
+interface LiveRowBlockProps {
+  lines: readonly LogDisplayLine[];
+  parsed?: readonly AnsiLine[];
+  options: AnsiRowProps["options"];
+  keepRowsMounted: boolean;
+}
+
+const LiveRowBlock = memo(function LiveRowBlock({ lines, parsed, options, keepRowsMounted }: LiveRowBlockProps) {
+  const blockRef = useRef<HTMLDivElement>(null);
+  const [placeholder, setPlaceholder] = useState<number>();
+  const revealSequence = useRef<number | undefined>(undefined);
+  const canVirtualize = lines.length === LOG_ROWS_PER_BLOCK && !keepRowsMounted;
+
+  useLayoutEffect(() => {
+    const block = blockRef.current;
+    const viewport = block?.closest("[data-log-output]");
+    if (!block || !viewport || !canVirtualize) return;
+
+    let nearViewport = true;
+    let width = 0;
+    let height = 0;
+    setPlaceholder(undefined);
+    const reveal = (event: Event) => {
+      nearViewport = true;
+      revealSequence.current = (event as CustomEvent<number>).detail;
+      setPlaceholder(undefined);
+    };
+    const sizeObserver = new ResizeObserver(([entry]) => {
+      const size = entry.contentRect;
+      if (!size.width) return;
+      const needsMeasure = width !== size.width || block.firstElementChild !== null;
+      width = size.width;
+      if (!needsMeasure) return;
+      if (!block.firstElementChild) {
+        height = 0;
+        setPlaceholder(undefined);
+      } else {
+        height = size.height;
+        if (!nearViewport && height) setPlaceholder(height);
+      }
+    });
+    // 留出滚轮的预渲染距离，屏外只保留已量出的折行高度。
+    const rangeObserver = new IntersectionObserver(([entry]) => {
+      nearViewport = entry.isIntersecting;
+      if (nearViewport) setPlaceholder(undefined);
+      else if (height) setPlaceholder(height);
+    }, { root: viewport, rootMargin: "450px 0px" });
+    sizeObserver.observe(block);
+    rangeObserver.observe(block);
+    block.addEventListener(REVEAL_LOG_BLOCK, reveal);
+    return () => {
+      sizeObserver.disconnect();
+      rangeObserver.disconnect();
+      block.removeEventListener(REVEAL_LOG_BLOCK, reveal);
+    };
+  }, [canVirtualize, lines, parsed, options]);
+
+  useLayoutEffect(() => {
+    if (placeholder !== undefined || revealSequence.current === undefined) return;
+    blockRef.current?.querySelector(`[data-log-line="${revealSequence.current}"]`)?.scrollIntoView({ block: "center" });
+    revealSequence.current = undefined;
+  }, [placeholder]);
+
+  const height = canVirtualize ? placeholder : undefined;
+  return (
+    <div ref={blockRef} data-log-block={Math.floor(lines[0].sequence / LOG_ROWS_PER_BLOCK)}
+      style={height === undefined ? undefined : { height }}>
+      {height === undefined && lines.map((line, index) => (
+        <AnsiRow key={line.sequence} sequence={line.sequence} text={line.text}
+          timestamp={options.showTimestamps ? line.ts : undefined} parsed={parsed?.[index]} options={options} />
+      ))}
+    </div>
+  );
+}, (previous, next) => previous.keepRowsMounted === next.keepRowsMounted
+  && previous.options === next.options && previous.lines.length === next.lines.length
+  && previous.lines.every((line, index) => line === next.lines[index] && sameAnsiLine(previous.parsed?.[index], next.parsed?.[index])));
+
 export const AnsiText = memo(function AnsiText({
   text,
   firstSequence = 0,
+  bufferedLines,
   showTimestamps = false,
   ansiEnabled = true,
   searchQuery = "",
@@ -240,27 +389,60 @@ export const AnsiText = memo(function AnsiText({
   levelFormat,
   className = "",
 }: AnsiTextProps) {
-  const lines = useMemo(() => parseAnsiLines(text, ansiEnabled), [text, ansiEnabled]);
+  const output = useRef<HTMLDivElement>(null);
+  const [selecting, setSelecting] = useState(false);
+  const live = bufferedLines !== undefined;
+  useEffect(() => {
+    if (!live) return;
+    const updateSelection = () => {
+      const selection = document.getSelection();
+      setSelecting(Boolean(output.current && selection?.rangeCount && !selection.isCollapsed
+        && selection.getRangeAt(0).intersectsNode(output.current)));
+    };
+    document.addEventListener("selectionchange", updateSelection);
+    return () => document.removeEventListener("selectionchange", updateSelection);
+  }, [live]);
+
+  const parsedLines = useMemo(() => {
+    if (!bufferedLines) return parseAnsiLines(text ?? "", ansiEnabled);
+    if (!bufferedLines.some((line) => line.text.includes("\x1b"))) return undefined;
+    // ANSI 样式可以跨行延续，整段解析保留每行实际继承的颜色。
+    const content = bufferedLines.map((line) => showTimestamps ? `[${line.ts}] ${line.text}` : line.text).join("\n");
+    return parseAnsiLines(content, ansiEnabled);
+  }, [text, bufferedLines, showTimestamps, ansiEnabled]);
   const sharedRules = useLogColorRules();
   const highlightLine = useMemo(
     () => createLogHighlighter([...highlightRules, ...sharedRules], searchQuery, caseSensitive),
     [highlightRules, sharedRules, searchQuery, caseSensitive],
   );
   const needle = caseSensitive ? searchQuery : searchQuery.toLowerCase();
+  const options = useMemo(() => ({ showTimestamps, caseSensitive, needle: filterOnly ? needle : "", highlightLine, levelFormat }),
+    [showTimestamps, caseSensitive, filterOnly, needle, highlightLine, levelFormat]);
+
+  const blocks: React.ReactNode[] = [];
+  if (bufferedLines) {
+    // 按日志序号分组，头部淘汰旧行时，中间的块仍可复用。
+    for (let start = 0; start < bufferedLines.length;) {
+      const sequence = bufferedLines[start].sequence;
+      const end = Math.min(bufferedLines.length, start + LOG_ROWS_PER_BLOCK - sequence % LOG_ROWS_PER_BLOCK);
+      blocks.push(<LiveRowBlock key={Math.floor(sequence / LOG_ROWS_PER_BLOCK)} lines={bufferedLines.slice(start, end)}
+        parsed={parsedLines?.slice(start, end)} options={options} keepRowsMounted={selecting} />);
+      start = end;
+    }
+  }
 
   return (
-    <div className={`break-all whitespace-pre-wrap font-mono text-xs leading-5 [--ansi-viewer-bg:#fff] [--ansi-viewer-fg:#0f172a] dark:[--ansi-viewer-bg:#0f172a] dark:[--ansi-viewer-fg:#e2e8f0] ${className}`}>
-      {lines.map((line, index) => {
-        if (filterOnly && needle) {
-          const body = showTimestamps ? line.plain.replace(TIMESTAMP_PREFIX_RE, "") : line.plain;
-          if (!(caseSensitive ? body : body.toLowerCase()).includes(needle)) return null;
-        }
-        return (
-          <div key={firstSequence + index} data-log-line={index} className="min-h-[1.25rem]">
-            {renderLine(line, showTimestamps, highlightLine, levelFormat)}
-          </div>
-        );
-      })}
+    <div ref={output} className={`break-all whitespace-pre-wrap font-mono text-xs leading-5 [--ansi-viewer-bg:#fff] [--ansi-viewer-fg:#0f172a] dark:[--ansi-viewer-bg:#0f172a] dark:[--ansi-viewer-fg:#e2e8f0] ${className}`}>
+      {bufferedLines ? blocks : parsedLines?.map((line, index) => (
+        <AnsiRow key={firstSequence + index} sequence={firstSequence + index} parsed={line} options={options} />
+      ))}
     </div>
   );
 });
+
+export const LiveAnsiText = memo(function LiveAnsiText({ visible: _visible, ...props }: AnsiDisplayOptions & {
+  visible: boolean;
+  bufferedLines: readonly LogDisplayLine[];
+}) {
+  return <AnsiText {...props} />;
+}, (previous, next) => !previous.visible && !next.visible);

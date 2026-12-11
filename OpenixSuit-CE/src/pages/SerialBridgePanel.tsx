@@ -257,6 +257,20 @@ const BridgeLogRecord = memo(function BridgeLogRecord({
   );
 });
 
+interface BridgeLogRowsProps {
+  rows: readonly BridgeRow[];
+  visible: boolean;
+  format: SerialFormat;
+  showTimestamps: boolean;
+}
+
+const BridgeLogRows = memo(function BridgeLogRows({ rows, format, showTimestamps }: BridgeLogRowsProps) {
+  return rows.map((row) => (
+    <BridgeLogRecord key={row.sequence} row={row} format={format} showTimestamps={showTimestamps} />
+  ));
+}, (previous, next) => (!previous.visible && !next.visible)
+  || (previous.rows === next.rows && previous.format === next.format && previous.showTimestamps === next.showTimestamps));
+
 export function SerialBridgePanel({
   origin,
   ports,
@@ -882,9 +896,7 @@ export function SerialBridgePanel({
                   : active ? "multiLog.bridge.waiting" : "multiLog.bridge.instructions")}
               </p>
             )}
-            {visibleRows.map((row) => (
-              <BridgeLogRecord key={row.sequence} row={row} format={display.format} showTimestamps={display.showTimestamps} />
-            ))}
+            <BridgeLogRows rows={visibleRows} visible={visible} format={display.format} showTimestamps={display.showTimestamps} />
           </div>
         </LogViewport>
         {visibleRows.length > 0 && (!display.autoScroll || followPaused) && (

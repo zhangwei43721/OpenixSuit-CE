@@ -46,7 +46,7 @@ import {
   SerialSessionInfo,
   SerialViewOptions,
 } from "../types/workbench";
-import { AnsiText, stripAnsi } from "../utils/ansi";
+import { LiveAnsiText, scrollToLiveLogLine, stripAnsi } from "../utils/ansi";
 import { configuredHighlightRules, detectLogLevelFormat, type LogHighlightRule } from "../utils/logHighlight";
 import { useAdbLogOutput, type AdbLogStream } from "./useAdbLogOutput";
 import { SerialBridgePanel, type BridgeSettingsHandle } from "./SerialBridgePanel";
@@ -62,6 +62,7 @@ import { appendHexRows, hexToBase64, SERIAL_LINE_SUFFIX, type BufferedLine } fro
 import { findSerialPort, portHasName, readSerialPortBinding, type SerialPortBinding } from "./serialPortBinding";
 
 interface SerialPageProps {
+  visible: boolean;
   activeWorkspace?: DeviceWorkspace | null;
   workspaces?: DeviceWorkspace[];
   adbDevices: AdbDevice[];
@@ -441,6 +442,7 @@ export function SerialPage(props: SerialPageProps) {
 }
 
 function SerialPageContent({
+  visible,
   activeWorkspace,
   workspaces = [],
   adbDevices,
@@ -830,18 +832,17 @@ function SerialPageContent({
 
   useLayoutEffect(() => {
     for (const pane of panes) {
+      const pendingFormat = pendingFormatScroll.current.get(pane.paneId);
+      if (!pendingFormat) continue;
       const el = scrollRefs.current[pane.paneId];
       if (!el || pane.hidden || !el.clientHeight) continue;
-      const pendingFormat = pendingFormatScroll.current.get(pane.paneId);
-      if (pendingFormat) {
-        el.scrollTop = pane.autoScroll && !pane.followPaused
-          ? el.scrollHeight : formatScrollPositions.current[pane.paneId]?.[pane.receiveFormat] ?? 0;
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          if (pendingFormatScroll.current.get(pane.paneId) === pendingFormat) {
-            pendingFormatScroll.current.delete(pane.paneId);
-          }
-        }));
-      }
+      el.scrollTop = pane.autoScroll && !pane.followPaused
+        ? el.scrollHeight : formatScrollPositions.current[pane.paneId]?.[pane.receiveFormat] ?? 0;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (pendingFormatScroll.current.get(pane.paneId) === pendingFormat) {
+          pendingFormatScroll.current.delete(pane.paneId);
+        }
+      }));
     }
     if (newPaneId.current && panes.some((pane) => pane.paneId === newPaneId.current)) {
       const grid = gridRef.current;
@@ -880,15 +881,15 @@ function SerialPageContent({
   const findMatch = (pane: SerialPaneState, direction: -1 | 1) => {
     const query = pane.searchQuery.trim().toLowerCase();
     if (!query) return;
-    const matchingIndexes = paneLines(pane).flatMap((line, index) =>
-      stripAnsi(line.text).toLowerCase().includes(query) ? [index] : []
+    const matchingLines = paneLines(pane).filter((line) =>
+      stripAnsi(line.text).toLowerCase().includes(query)
     );
-    if (!matchingIndexes.length) return;
+    if (!matchingLines.length) return;
     const current = searchMatchPositions.current[pane.paneId] ?? (direction > 0 ? -1 : 0);
-    const next = (current + direction + matchingIndexes.length) % matchingIndexes.length;
+    const next = (current + direction + matchingLines.length) % matchingLines.length;
     searchMatchPositions.current[pane.paneId] = next;
-    const line = scrollRefs.current[pane.paneId]?.querySelector<HTMLElement>(`[data-log-line="${matchingIndexes[next]}"]`);
-    line?.scrollIntoView({ block: "center" });
+    const viewport = scrollRefs.current[pane.paneId];
+    if (viewport) scrollToLiveLogLine(viewport, matchingLines[next].sequence);
   };
 
   const handleLoadLogProfile = (profile: LogProfile, scope = workspaceId) => {
@@ -1585,9 +1586,6 @@ function SerialPageContent({
                 const matchingLineCount = searchNeedle
                   ? receivedLines.reduce((count, line) => count + Number(stripAnsi(line.text).toLowerCase().includes(searchNeedle)), 0)
                   : 0;
-                const displayLines = receivedLines
-                  .map((l) => (pane.showTimestamps ? `[${l.ts}] ${l.text}` : l.text))
-                  .join("\n");
 
                 return (
                   <div
@@ -1773,7 +1771,7 @@ function SerialPageContent({
                         }}
                         onScroll={(event) => handleReceiveScroll(pane, event.currentTarget)}
                         data-log-output
-                        className="h-full overflow-auto px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100"
+                        className="h-full overflow-auto [contain:strict] px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100"
                       >
                         {receivedLines.length === 0 ? (
                           <div className="text-xs text-slate-400 dark:text-slate-600 font-mono">
@@ -1786,9 +1784,9 @@ function SerialPageContent({
                               : t("multiLog.serialHint"))}
                           </div>
                         ) : (
-                          <AnsiText
-                            text={displayLines}
-                            firstSequence={receivedLines[0].sequence}
+                          <LiveAnsiText
+                            visible={visible && subView === "live" && (!enlarged || isEnlarged)}
+                            bufferedLines={receivedLines}
                             showTimestamps={pane.showTimestamps}
                             ansiEnabled={pane.ansiEnabled && !hexOutput}
                             searchQuery={pane.searchQuery}
@@ -1967,7 +1965,7 @@ function SerialPageContent({
           <SerialBridgePanel
             origin={{ workspace_id: workspace?.id || undefined, workspace_name: workspace?.name,
               profile_id: applied?.id, profile_name: applied?.name, channel: t("multiLog.bridge.tab") }}
-            visible={current && subView === "bridge"}
+            visible={visible && current && subView === "bridge"}
             settingsRef={(handle) => { if (handle) bridges.current.set(scope, handle); else bridges.current.delete(scope); }}
             connectEndpoint={async (id) => {
               const pane = panesRef.current.find((entry) => entry.paneId === id && entry.workspaceId === scope);
