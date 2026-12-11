@@ -3,8 +3,8 @@ interface Curve {
   values: number[];
 }
 
-const SNAP_RADIUS = 12;
-const RELEASE_RADIUS = 16;
+const SNAP_RADIUS = 6;
+const RELEASE_RADIUS = 8;
 
 function distanceToCurve(
   values: number[], x: number, y: number, step: number, yOf: (value: number) => number,
