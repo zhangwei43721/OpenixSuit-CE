@@ -27,7 +27,7 @@ import { LogMarkedText } from "../utils/ansi";
 interface DeviceMonitorPageProps {
   serial: string;
   onLog: (msg: string) => void;
-  onNavigateAdbPath?: (remotePath: string) => void;
+  onNavigateAdbPath?: (remotePath: string, kind: "entry" | "directory") => void;
 }
 
 interface TopProcessRow {
@@ -152,7 +152,7 @@ export function DeviceMonitorPage({
   const [pollIntervalMs, setPollIntervalMs] = useState<number>(2000);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [statMode, setStatMode] = useState<"avg" | "max">("avg");
+  const [statMode, setStatMode] = useState<"avg" | "max">("max");
   const [layoutMode, setLayoutMode] = useState<"grid" | "list">("grid");
   const [topViewMode, setTopViewMode] = useState<"table" | "raw">("table");
   const [topQuery, setTopQuery] = useState("");
@@ -521,7 +521,7 @@ export function DeviceMonitorPage({
         <div className="flex flex-wrap items-center gap-2">
           <div className="ui-title">
             <Activity className="w-4 h-4 text-blue-500" />
-            <span>{isEn ? "Device Performance Monitor" : "设备性能监控"}</span>
+            <span>{t("nav.monitor")}</span>
           </div>
           <span className="text-xs font-mono tabular-nums px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
             {serial || (isEn ? "No ADB Device" : "未连接设备")}
@@ -594,18 +594,7 @@ export function DeviceMonitorPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Avg vs Max */}
           <div className="ui-segmented">
-            <button
-              onClick={() => setStatMode("avg")}
-              className={`ui-segmented-btn ${
-                statMode === "avg"
-                  ? "bg-slate-800 text-white shadow-sm dark:bg-slate-700"
-                  : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
-              }`}
-            >
-              {isEn ? "Avg" : "均值"}
-            </button>
             <button
               onClick={() => setStatMode("max")}
               className={`ui-segmented-btn ${
@@ -615,6 +604,16 @@ export function DeviceMonitorPage({
               }`}
             >
               {isEn ? "Max" : "峰值"}
+            </button>
+            <button
+              onClick={() => setStatMode("avg")}
+              className={`ui-segmented-btn ${
+                statMode === "avg"
+                  ? "bg-slate-800 text-white shadow-sm dark:bg-slate-700"
+                  : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+              }`}
+            >
+              {isEn ? "Avg" : "均值"}
             </button>
           </div>
 
@@ -704,7 +703,7 @@ export function DeviceMonitorPage({
             <div className="min-w-0">
               <div className="ui-title">
                 <Cpu className="w-4 h-4 text-blue-500" />
-                <span>{isEn ? "CPU Usage" : "CPU 使用率"}</span>
+                <span>CPU</span>
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono tabular-nums">
                 <span className="text-blue-600 dark:text-blue-400">
@@ -790,7 +789,7 @@ export function DeviceMonitorPage({
             <div className="min-w-0">
               <div className="ui-title">
                 <MemoryStick className="w-4 h-4 text-violet-500" />
-                <span>{isEn ? "Memory Usage" : "内存使用率"}</span>
+                <span>{isEn ? "Memory" : "内存"}</span>
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono tabular-nums">
                 <span className="text-violet-600 dark:text-violet-400">
@@ -866,7 +865,7 @@ export function DeviceMonitorPage({
             <div className="min-w-0">
               <div className="ui-title">
                 <Network className="w-4 h-4 text-cyan-500" />
-                <span>{isEn ? "Network Throughput" : "网络吞吐"}</span>
+                <span>{isEn ? "Network" : "网络"}</span>
                 {netIfaceNames.length > 0 && (
                   <select
                     value={activeNetIface}
@@ -943,7 +942,7 @@ export function DeviceMonitorPage({
             <div className="min-w-0">
               <div className="ui-title">
                 <HardDrive className="w-4 h-4 text-amber-500" />
-                <span>{isEn ? "Disk I/O" : "磁盘 I/O"}</span>
+                <span>{isEn ? "Disk" : "磁盘"}</span>
                 {diskDevNames.length > 0 && (
                   <select
                     value={activeDiskDev}
@@ -1023,7 +1022,7 @@ export function DeviceMonitorPage({
           >
             <div className="ui-title">
               <HardDrive className="w-4 h-4 text-emerald-500" />
-              <span>{isEn ? "Storage Usage" : "存储占用"}</span>
+              <span>{isEn ? "Storage" : "存储"}</span>
               <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300">
                 {latest.storage.length +
                   unmountedEntries.filter((u) => !latest.storage.some((s) => s.mount === u.mount)).length}
@@ -1042,9 +1041,20 @@ export function DeviceMonitorPage({
                   title={`${m.device} → ${m.mount}${m.fstype ? ` (${m.fstype})` : ""}`}
                 >
                   <div className="flex items-center justify-between gap-2 min-w-0">
-                    <span className="font-mono text-xs font-medium text-slate-700 dark:text-slate-200 truncate min-w-0">
-                      {m.mount}
-                    </span>
+                    {mounted && serial && onNavigateAdbPath ? (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateAdbPath(m.mount, "directory")}
+                        title={isEn ? `Open ${m.mount} in ADB Explorer` : `在 ADB 文件管理中打开 ${m.mount}`}
+                        className="min-w-0 truncate rounded-sm text-left font-mono text-xs font-medium text-blue-600 underline underline-offset-2 hover:text-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-blue-400 dark:hover:text-blue-300"
+                      >
+                        {m.mount}
+                      </button>
+                    ) : (
+                      <span className="min-w-0 truncate font-mono text-xs font-medium text-slate-700 dark:text-slate-200">
+                        {m.mount}
+                      </span>
+                    )}
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
                         {storageSize(m.used_kb)} / {storageSize(m.total_kb)}
@@ -1118,7 +1128,7 @@ export function DeviceMonitorPage({
         <div className="ui-card-header">
           <div className="flex items-center gap-2">
             <span className="ui-title">
-              {isEn ? "Top Process Snapshot" : "Top 进程快照输出"}
+              {isEn ? "Processes" : "进程"}
             </span>
             {parsedTop.rows.length > 0 && (
               <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
@@ -1227,7 +1237,7 @@ export function DeviceMonitorPage({
                               <button
                                 key={p}
                                 type="button"
-                                onClick={() => onNavigateAdbPath(p)}
+                                onClick={() => onNavigateAdbPath(p, "entry")}
                                 title={isEn ? `Locate ${p} in ADB Explorer` : `在 ADB 文件管理中定位 ${p}`}
                                 className="inline-flex items-center gap-1 rounded-md border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-[11px] text-blue-600 hover:bg-blue-500/20 dark:text-blue-400"
                               >

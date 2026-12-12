@@ -94,6 +94,12 @@ type PromptModal =
   | { type: "delete"; names: string[] }
   | null;
 
+export interface AdbJumpRequest {
+  serial: string;
+  path: string;
+  kind: "entry" | "directory";
+}
+
 export function AdbExplorer({
   serial: requestedSerial,
   theme,
@@ -102,7 +108,7 @@ export function AdbExplorer({
 }: {
   serial: string;
   theme: "dark" | "light";
-  jumpRequest?: { path: string; seq: number } | null;
+  jumpRequest?: AdbJumpRequest | null;
   onLog: (msg: string) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -237,21 +243,7 @@ export function AdbExplorer({
     };
   }, []);
 
-  useEffect(() => {
-    setSearch("");
-    if (serial) {
-      const savedPath = getSavedPathForSerial(serial);
-      setCurrentPath(savedPath);
-      loadDir(serial, savedPath, true);
-    } else {
-      reqIdRef.current += 1;
-      setLoading(false);
-      setEntries([]);
-      setSelectedNames([]);
-    }
-  }, [serial]);
-
-  const jumpToPath = async (input: string, fallbackToRoot = false) => {
+  const jumpToPath = async (input: string, kind?: AdbJumpRequest["kind"]) => {
     if (!serial) return false;
     const raw = input.trim();
     if (!raw.startsWith("/") || /[\x00-\x1f\x7f]/.test(raw)) {
@@ -260,10 +252,11 @@ export function AdbExplorer({
     }
     const path = raw.replace(/\/{2,}/g, "/").replace(/\/$/, "") || "/";
     setSearch("");
-    if (path === "/") return Boolean(await loadDir(serial, "/"));
+    if (kind === "directory" || path === "/") return Boolean(await loadDir(serial, path));
     const lastSlash = path.lastIndexOf("/");
     const parent = path.slice(0, lastSlash) || "/";
     const name = path.slice(lastSlash + 1);
+    const fallbackToRoot = kind === "entry";
     const list = await loadDir(serial, parent, fallbackToRoot, name);
     if (!list || serialRef.current !== serial) return false;
     const match = list.find((item) => item.name === name);
@@ -277,8 +270,28 @@ export function AdbExplorer({
 
   const jumpToPathRef = useRef(jumpToPath);
   jumpToPathRef.current = jumpToPath;
+  const previousSerial = useRef<string | null>(null);
+  const handledJump = useRef<AdbJumpRequest | null>(null);
   useEffect(() => {
-    if (serial && jumpRequest?.path) void jumpToPathRef.current(jumpRequest.path, true);
+    const deviceChanged = previousSerial.current !== serial;
+    previousSerial.current = serial;
+    if (serial && jumpRequest?.serial === serial && handledJump.current !== jumpRequest) {
+      handledJump.current = jumpRequest;
+      void jumpToPathRef.current(jumpRequest.path, jumpRequest.kind);
+      return;
+    }
+    if (!deviceChanged) return;
+    setSearch("");
+    if (serial) {
+      const savedPath = getSavedPathForSerial(serial);
+      setCurrentPath(savedPath);
+      void loadDirRef.current(serial, savedPath, true);
+    } else {
+      reqIdRef.current += 1;
+      setLoading(false);
+      setEntries([]);
+      setSelectedNames([]);
+    }
   }, [serial, jumpRequest]);
 
   const joinPath = (name: string) => (currentPath === "/" ? `/${name}` : `${currentPath}/${name}`);

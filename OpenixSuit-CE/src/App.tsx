@@ -11,7 +11,7 @@ import { AppSettings, loadSettings, saveSettings, ThemeMode } from "./store/sett
 import { FlashHub } from "./pages/FlashHub";
 import { SerialPage } from "./pages/SerialPage";
 import { EfelDebugger } from "./pages/EfelDebugger";
-import { AdbExplorer } from "./pages/AdbExplorer";
+import { AdbExplorer, type AdbJumpRequest } from "./pages/AdbExplorer";
 import { AdbTerminalPage } from "./pages/AdbTerminalPage";
 import { DeviceMonitorPage } from "./pages/DeviceMonitorPage";
 import { AdbScreenPage } from "./pages/AdbScreenPage";
@@ -82,7 +82,7 @@ export default function App() {
   const [syncEvents, setSyncEvents] = useState<
     Array<{ time: string; source: string; action: string; status: string; message: string }>
   >([]);
-  const [adbJumpRequest, setAdbJumpRequest] = useState<{ path: string; seq: number } | null>(null);
+  const [adbJumpRequest, setAdbJumpRequest] = useState<AdbJumpRequest | null>(null);
 
   const inheritedDefault = useMemo(() => defaultWorkspace(i18n.t("nav.globalDefault")), [i18n.language]);
   const workspaceList = useMemo(() => workspaces.some(ws => ws.id === "")
@@ -536,8 +536,9 @@ export default function App() {
               <DeviceMonitorPage
                 serial={selectedAdbSerial}
                 onLog={appendLog}
-                onNavigateAdbPath={(remotePath) => {
-                  setAdbJumpRequest({ path: remotePath, seq: Date.now() });
+                onNavigateAdbPath={(path, kind) => {
+                  if (!selectedAdbSerial) return;
+                  setAdbJumpRequest({ serial: selectedAdbSerial, path, kind });
                   selectTab("adb");
                 }}
               />
