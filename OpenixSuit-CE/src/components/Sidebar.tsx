@@ -291,7 +291,7 @@ export function Sidebar({
   return (
     <aside
       style={{ width: collapsed ? 80 : 226 }}
-      className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 transition-[width] motion-reduce:transition-none dark:border-slate-800 dark:bg-slate-900"
+      className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900"
     >
       <div className={`flex h-10 shrink-0 items-center gap-1 border-b border-slate-200 px-1 dark:border-slate-800 ${
         collapsed ? "justify-center" : "justify-between"
@@ -304,7 +304,7 @@ export function Sidebar({
           aria-label={t(collapsed ? "nav.expand" : "nav.collapse")}
           title={t(collapsed ? "nav.expand" : "nav.collapse")}
           className={`flex h-6 shrink-0 items-center gap-1 rounded-md px-1 text-xs text-slate-500 hover:bg-slate-200 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 ${
-            collapsed ? "w-7 justify-center" : ""
+            collapsed ? "w-full justify-center" : ""
           }`}
         >
           {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronLeft className="size-4" />}

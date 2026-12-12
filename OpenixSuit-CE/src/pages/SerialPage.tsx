@@ -49,6 +49,7 @@ import {
 import { LiveAnsiText, scrollToLiveLogLine, stripAnsi } from "../utils/ansi";
 import { configuredHighlightRules, detectLogLevelFormat, type LogHighlightRule } from "../utils/logHighlight";
 import { useAdbLogOutput, type AdbLogStream } from "./useAdbLogOutput";
+import { useLiveLogBuffer } from "./useLiveLogBuffer";
 import { SerialBridgePanel, type BridgeSettingsHandle } from "./SerialBridgePanel";
 import LogHistoryPage from "./LogHistoryPage";
 import { LogProfileControls } from "./LogProfileControls";
@@ -58,7 +59,7 @@ import { LogColorSettings } from "./LogColorSettings";
 import { LogColorProvider, useLogColorSettings } from "../store/logColors";
 import { LogCaptureSettings } from "./LogCaptureSettings";
 import { layoutPatch, panePatch, sharedHighlightPatch, paneSettings as cliPaneSettings, settingsObject, type LogUiRequest } from "./logUiPaneSettings";
-import { appendHexRows, hexToBase64, SERIAL_LINE_SUFFIX, type BufferedLine } from "./serialFormats";
+import { hexToBase64, SERIAL_LINE_SUFFIX, type BufferedLine } from "./serialFormats";
 import { findSerialPort, portHasName, readSerialPortBinding, type SerialPortBinding } from "./serialPortBinding";
 
 interface SerialPageProps {
@@ -148,7 +149,6 @@ const defaultCoding = (): SerialLineCoding => ({
   flow_control: "none",
 });
 
-const MAX_BUFFER_LINES = 4000;
 const LOG_COLUMNS_KEY = "openix_log_columns";
 
 
@@ -182,11 +182,6 @@ function serializePaneSettings(panes: SerialPaneState[]): string {
   return JSON.stringify(panes.map((pane) =>
     Object.fromEntries(PANE_SETTING_KEYS.map((key) => [key, pane[key]]))
   ));
-}
-
-function formatNowTime(): string {
-  const d = new Date();
-  return d.toTimeString().slice(0, 8);
 }
 
 function createPane(portName = "", baudRate = 115200, label?: string): SerialPaneState {
@@ -253,8 +248,8 @@ function loadSerialView(options?: SerialViewOptions): Partial<SerialPaneState> {
   };
 }
 
-function paneLines(pane: SerialPaneState): BufferedLine[] {
-  return pane.source === "serial" && pane.receiveFormat === "hex" ? pane.hexRows : pane.lines;
+function paneLines(pane: SerialPaneState, content: Pick<SerialPaneState, "lines" | "hexRows"> = pane): BufferedLine[] {
+  return pane.source === "serial" && pane.receiveFormat === "hex" ? content.hexRows : content.lines;
 }
 
 function createProfilePane(source: LogProfileSource): SerialPaneState {
@@ -394,43 +389,8 @@ function adbDeviceAvailable(devices: AdbDevice[], serial: string): boolean {
   return adbDeviceOnline(resolveAdbDevice(serial, devices));
 }
 
-function appendChunkToLines(
-  prevLines: BufferedLine[],
-  endsWithNewline: boolean,
-  chunk: string,
-  timestamp: string
-): { lines: BufferedLine[]; endsWithNewline: boolean; addedLines: number } {
-  if (!chunk) return { lines: prevLines, endsWithNewline, addedLines: 0 };
-  const ts = timestamp ? timestamp.slice(0, 12) : formatNowTime();
-  const normalized = chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const parts = normalized.split("\n");
-  const next = prevLines.slice();
-  let sequence = (next[next.length - 1]?.sequence ?? -1) + 1;
-
-  let startIdx = 0;
-  if (!endsWithNewline && next.length > 0) {
-    next[next.length - 1] = {
-      ...next[next.length - 1],
-      text: next[next.length - 1].text + parts[0],
-    };
-    startIdx = 1;
-  }
-
-  let addedLines = 0;
-  for (let i = startIdx; i < parts.length; i++) {
-    // Skip trailing empty segment after final newline until real chars arrive
-    if (i === parts.length - 1 && parts[i] === "") {
-      continue;
-    }
-    next.push({ sequence: sequence++, ts, text: parts[i] });
-    addedLines++;
-  }
-
-  const ended = normalized.endsWith("\n");
-  const trimmed =
-    next.length > MAX_BUFFER_LINES ? next.slice(next.length - MAX_BUFFER_LINES) : next;
-
-  return { lines: trimmed, endsWithNewline: ended, addedLines };
+function canConnectInBatch(pane: SerialPaneState): boolean {
+  return pane.source === "serial" && !!pane.portName && !pane.connected && !pane.connecting && !pane.stopping;
 }
 
 export function SerialPage(props: SerialPageProps) {
@@ -515,6 +475,16 @@ function SerialPageContent({
     return (slots.length ? slots.map((slot) => ({ ...createPane(slot.port_name, slot.baud_rate || 115200, slot.label), coding: slot.line_coding ?? defaultCoding(), serialBinding: slot.binding })) : [createPane()])
       .map((pane) => ({ ...pane, workspaceId }));
   });
+  const {
+    append: appendLog, clear: clearLog, deferDisplay, finish: finishLog,
+    latest: latestLog, publish: publishLog,
+  } = useLiveLogBuffer(setPanes);
+
+  const finishSession = useCallback((sessionId: string, error?: string | null, interrupted = false) => {
+    finishLog(sessionId);
+    setPanes((prev) => endLogSession(prev, sessionId, error, interrupted));
+  }, [finishLog]);
+
   useEffect(() => {
     if (!activeWorkspace) return;
     setPanes((previous) => previous.map((pane) => {
@@ -684,7 +654,7 @@ function SerialPageContent({
   // trailing bytes between chunks internally via stream: true)
   const decoderRefs = useRef<Record<string, { decoder: TextDecoder | null; charset: SerialCharset }>>({});
 
-  const getDecoder = (paneId: string, charset: SerialCharset) => {
+  const getDecoder = useCallback((paneId: string, charset: SerialCharset) => {
     let entry = decoderRefs.current[paneId];
     if (!entry || entry.charset !== charset) {
       entry = {
@@ -694,7 +664,7 @@ function SerialPageContent({
       decoderRefs.current[paneId] = entry;
     }
     return entry;
-  };
+  }, []);
 
   const clearDecoder = useCallback((paneId: string) => {
     delete decoderRefs.current[paneId];
@@ -702,73 +672,35 @@ function SerialPageContent({
 
   // Listen to serial-data events
   useEffect(() => {
+    let mounted = true;
     const listener = listen<SerialDataPayload>("serial-data", (event) => {
       const payload = event.payload;
-      if (!payload || !panesRef.current.some((pane) => pane.sessionId === payload.session_id)) return;
-      setPanes((prev) =>
-        prev.map((pane) => {
-          if (pane.source !== "serial" || pane.sessionId !== payload.session_id) return pane;
-          // Prefer raw bytes decoded with the pane charset; fall back to backend lossy chunk.
-          let text = payload.chunk;
-          let hexRows = pane.hexRows;
-          if (payload.data_base64 && payload.data_base64.length > 0) {
-            try {
-              const bytes = b64ToBytes(payload.data_base64);
-              hexRows = appendHexRows(hexRows, bytes, payload.timestamp ? payload.timestamp.slice(0, 12) : formatNowTime());
-              if (pane.charset === "latin1") {
-                text = decodeChunk(bytes, pane.charset);
-              } else {
-                const entry = getDecoder(pane.paneId, pane.charset);
-                // stream: true retains incomplete multibyte trailing bytes
-                text = entry.decoder!.decode(bytes, { stream: true });
-              }
-            } catch {
-              text = payload.chunk;
-            }
-          }
-          const updated = appendChunkToLines(
-            pane.lines,
-            pane.endsWithNewline,
-            text,
-            payload.timestamp
-          );
-          return {
-            ...pane,
-            lines: updated.lines,
-            hexRows,
-            endsWithNewline: updated.endsWithNewline,
-            followNewLines: pane.followPaused
-              ? pane.followNewLines + updated.addedLines
-              : 0,
-          };
-        })
-      );
+      if (!mounted || !payload) return;
+      const pane = panesRef.current.find((entry) => entry.source === "serial" && entry.sessionId === payload.session_id);
+      if (!pane) return;
+      let text = payload.chunk;
+      let bytes: Uint8Array | undefined;
+      if (payload.data_base64) {
+        try {
+          bytes = b64ToBytes(payload.data_base64);
+          text = pane.charset === "latin1" ? decodeChunk(bytes, pane.charset)
+            : getDecoder(pane.paneId, pane.charset).decoder!.decode(bytes, { stream: true });
+        } catch {
+          text = payload.chunk;
+        }
+      }
+      appendLog(pane, { text, timestamp: payload.timestamp, bytes });
     });
     return () => {
+      mounted = false;
       void listener.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, []);
+  }, [appendLog, getDecoder]);
 
   const onAdbChunk = useCallback((id: string, text: string, timestamp: string, stream: AdbLogStream) => {
-    setPanes((prev) => prev.map((pane) => {
-      if (pane.source !== "adb" || pane.sessionId !== id) return pane;
-      const startsAnotherStream = pane.lastAdbStream !== undefined && pane.lastAdbStream !== stream;
-      const updated = appendChunkToLines(
-        pane.lines,
-        pane.endsWithNewline || startsAnotherStream,
-        text,
-        timestamp
-      );
-      return {
-        ...pane,
-        ...updated,
-        lastAdbStream: stream,
-        followNewLines: pane.followPaused
-          ? pane.followNewLines + updated.addedLines
-          : 0,
-      };
-    }));
-  }, []);
+    const pane = panesRef.current.find((entry) => entry.source === "adb" && entry.sessionId === id);
+    if (pane) appendLog(pane, { text, timestamp, stream });
+  }, [appendLog]);
 
   const ownsSession = useCallback((id: string) => panesRef.current.some((pane) => pane.sessionId === id), []);
   const adbOutput = useAdbLogOutput(onAdbChunk, ownsSession);
@@ -789,7 +721,7 @@ function SerialPageContent({
       const pane = panesRef.current.find((item) => item.sessionId === session.id);
       if (pane?.source === "serial") clearDecoder(pane.paneId);
       const interrupted = kind === "interrupted";
-      flushSync(() => setPanes((prev) => endLogSession(prev, session.id, interrupted ? null : error, interrupted)));
+      flushSync(() => finishSession(session.id, interrupted ? null : error, interrupted));
     });
     void subscription.catch(() => {}).then(async () => {
       if (!mounted) return;
@@ -800,7 +732,7 @@ function SerialPageContent({
       pendingSessionSnapshot.current = null;
       void subscription.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, [clearDecoder, syncExistingSessions, workspaceId]);
+  }, [clearDecoder, finishSession, syncExistingSessions, workspaceId]);
 
   useEffect(() => {
     if (sessionsLoaded && adbOutput.ready) restoreAdbRef.current(adbDevices);
@@ -865,17 +797,21 @@ function SerialPageContent({
   };
 
   const handleReceiveScroll = (pane: SerialPaneState, element: HTMLDivElement) => {
-    if (!pane.autoScroll || pendingFormatScroll.current.has(pane.paneId)) return;
-    const scrollable = element.scrollHeight > element.clientHeight;
-    if (!scrollable) return;
+    if (pendingFormatScroll.current.has(pane.paneId) || element.scrollHeight <= element.clientHeight) return;
     const paused = !isAtLogEnd(element);
-    if (paused !== pane.followPaused) updatePane(pane.paneId, { followPaused: paused, ...(paused ? {} : { followNewLines: 0 }) });
+    if (paused) deferDisplay();
+    if (pane.autoScroll && paused !== pane.followPaused) {
+      updatePane(pane.paneId, { followPaused: paused, ...(paused ? {} : { followNewLines: 0 }) });
+    }
   };
 
   const jumpToLatest = (pane: SerialPaneState) => {
+    flushSync(() => {
+      if (pane.sessionId) publishLog(pane.sessionId);
+      if (pane.followPaused) updatePane(pane.paneId, { followPaused: false, followNewLines: 0 });
+    });
     const element = scrollRefs.current[pane.paneId];
     if (element) element.scrollTop = element.scrollHeight;
-    if (pane.followPaused) updatePane(pane.paneId, { followPaused: false, followNewLines: 0 });
   };
 
   const findMatch = (pane: SerialPaneState, direction: -1 | 1) => {
@@ -989,7 +925,7 @@ function SerialPageContent({
       return session.id;
     } catch (err) {
       const msg = String(err);
-      setPanes((prev) => endLogSession(prev, requestedId, msg, !!restorePort));
+      finishSession(requestedId, msg, !!restorePort);
       onLog(`serial_open error: ${msg}`);
     }
   };
@@ -1164,7 +1100,7 @@ function SerialPageContent({
       return sessionId;
     } catch (err) {
       adbOutput.forget(sessionId);
-      setPanes((prev) => endLogSession(prev, sessionId, String(err)));
+      finishSession(sessionId, String(err));
     }
   };
 
@@ -1207,7 +1143,7 @@ function SerialPageContent({
         clearDecoder(pane.paneId);
         onLog(isEn ? `Serial closed: ${pane.portName}` : `串口已断开: ${pane.portName}`);
       }
-      setPanes((prev) => endLogSession(prev, sessionId));
+      finishSession(sessionId);
       return true;
     } catch (err) {
       const msg = String(err);
@@ -1222,7 +1158,7 @@ function SerialPageContent({
   const handleConnectAllWorkspace = async () => {
     for (const { paneId } of workspacePanes) {
       const pane = panesRef.current.find((item) => item.paneId === paneId);
-      if (pane?.source === "serial" && !pane.connected && !pane.connecting && !pane.stopping && pane.portName) {
+      if (pane && canConnectInBatch(pane)) {
         await handleConnect(pane);
       }
     }
@@ -1280,7 +1216,7 @@ function SerialPageContent({
   };
 
   const handleExportLog = async (pane: SerialPaneState) => {
-    const content = paneLines(pane)
+    const content = paneLines(pane, latestLog(pane))
       .map((l) => (pane.showTimestamps ? `[${l.ts}] ${stripAnsi(l.text)}` : stripAnsi(l.text)))
       .join("\n");
     try {
@@ -1378,8 +1314,9 @@ function SerialPageContent({
 
   const clearPane = (pane: SerialPaneState) => {
     clearDecoder(pane.paneId);
+    clearLog(pane.sessionId);
     delete formatScrollPositions.current[pane.paneId];
-    updatePane(pane.paneId, { lines: [], hexRows: [], endsWithNewline: true, followPaused: false });
+    updatePane(pane.paneId, { lines: [], hexRows: [], endsWithNewline: true, followPaused: false, followNewLines: 0 });
   };
   const toggleEnlargedPane = (paneId: string) => {
     if (enlargedPaneId === paneId) {
@@ -1422,7 +1359,7 @@ function SerialPageContent({
               }`}
             >
               <History className="w-3.5 h-3.5" />
-              {t("serial.logsTab", { defaultValue: isEn ? "Saved Logs" : "历史日志浏览" })}
+              {t("multiLog.historyTab")}
             </button>
             <button
               type="button"
@@ -1434,7 +1371,7 @@ function SerialPageContent({
               }`}
             >
               <Cable className="w-3.5 h-3.5" />
-              {t("multiLog.bridge.tab")}
+              {t("multiLog.bridgeTab")}
             </button>
             <button
               type="button"
@@ -1462,8 +1399,8 @@ function SerialPageContent({
               {t("logWorkspace.loaded", { name: appliedProfiles[workspaceId].name })}
             </span>
           )}
-          {workspacePanes.some((pane) => pane.source === "serial" && pane.portName) && subView === "live" && (
-            <button onClick={handleConnectAllWorkspace} className="ui-btn-success px-2.5 py-1">
+          {subView === "live" && workspacePanes.some(canConnectInBatch) && (
+            <button type="button" onClick={handleConnectAllWorkspace} className="ui-btn-success px-2.5 py-1">
               {isEn ? "Connect All" : "一键全连"}
             </button>
           )}
@@ -1769,19 +1706,16 @@ function SerialPageContent({
                           if (el) scrollRefs.current[pane.paneId] = el;
                           else delete scrollRefs.current[pane.paneId];
                         }}
+                        onWheel={deferDisplay}
                         onScroll={(event) => handleReceiveScroll(pane, event.currentTarget)}
                         data-log-output
                         className="h-full overflow-auto [contain:strict] px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100"
                       >
                         {receivedLines.length === 0 ? (
                           <div className="text-xs text-slate-400 dark:text-slate-600 font-mono">
-                            {!waitingForDevice && (isAdb
-                              ? t(isBusy ? "multiLog.adbWaiting" : "multiLog.adbHint")
-                              : pane.connected
-                                ? isEn
-                                ? "Connected. Waiting for serial data..."
-                                : "已连接，等待串口数据..."
-                              : t("multiLog.serialHint"))}
+                            {!waitingForDevice && t((isAdb ? isBusy : pane.connected)
+                              ? "multiLog.waitingOutput"
+                              : isAdb ? "multiLog.adbHint" : "multiLog.serialHint")}
                           </div>
                         ) : (
                           <LiveAnsiText

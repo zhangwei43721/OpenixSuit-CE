@@ -318,7 +318,6 @@ const LiveRowBlock = memo(function LiveRowBlock({ lines, parsed, options, keepRo
     if (!block || !viewport || !canVirtualize) return;
 
     let nearViewport = true;
-    let width = 0;
     let height = 0;
     setPlaceholder(undefined);
     const reveal = (event: Event) => {
@@ -328,17 +327,10 @@ const LiveRowBlock = memo(function LiveRowBlock({ lines, parsed, options, keepRo
     };
     const sizeObserver = new ResizeObserver(([entry]) => {
       const size = entry.contentRect;
-      if (!size.width) return;
-      const needsMeasure = width !== size.width || block.firstElementChild !== null;
-      width = size.width;
-      if (!needsMeasure) return;
-      if (!block.firstElementChild) {
-        height = 0;
-        setPlaceholder(undefined);
-      } else {
-        height = size.height;
-        if (!nearViewport && height) setPlaceholder(height);
-      }
+      // 变宽或变窄时继续用上次的占位高度，滚到附近再按新宽度重排。
+      if (!size.width || !block.firstElementChild) return;
+      height = size.height;
+      if (!nearViewport && height) setPlaceholder(height);
     });
     // 留出滚轮的预渲染距离，屏外只保留已量出的折行高度。
     const rangeObserver = new IntersectionObserver(([entry]) => {
