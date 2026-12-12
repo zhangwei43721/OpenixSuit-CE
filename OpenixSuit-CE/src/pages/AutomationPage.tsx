@@ -586,7 +586,7 @@ export function AutomationPage({ onLog, workspace }: AutomationPageProps) {
             }`}
           >
             <Workflow className="h-3.5 w-3.5" />
-            {isEn ? "Event Trigger Rules" : "事件触发规则"}
+            {t("automation.ruleTab")}
           </button>
           <button
             type="button"
@@ -598,7 +598,7 @@ export function AutomationPage({ onLog, workspace }: AutomationPageProps) {
             }`}
           >
             <Zap className="h-3.5 w-3.5" />
-            {isEn ? "Programmable Power" : "可编程电源配置"}
+            {t("automation.powerTab")}
           </button>
         </div>
 
@@ -1235,7 +1235,7 @@ export function AutomationPage({ onLog, workspace }: AutomationPageProps) {
               <div className="ui-card-header">
                 <div className="ui-title">
                   <Sparkles className="h-4 w-4 text-blue-500" />
-                  <span>{isEn ? "Rule Flowchart Preview" : "规则执行流程图预览"}</span>
+                  <span>{t("automation.flowPreview")}</span>
                 </div>
                 {selectedRule && (
                   <span

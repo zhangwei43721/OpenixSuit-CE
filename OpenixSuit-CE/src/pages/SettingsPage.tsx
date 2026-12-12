@@ -58,29 +58,24 @@ export function SettingsPage({
           </select>
         </label>
 
-        <label className={SETTING_ROW}>
-          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <span className="font-medium">{t("settings.usb")}</span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">{t("settings.usbDesc")}</span>
-          </span>
-          <select
-            value={settings.usb_backend}
-            onChange={(e) => onUpdate({ usb_backend: e.target.value as UsbBackend })}
-            className={SETTING_SELECT}
-          >
-            <option value="auto">Auto</option>
-            <option value="winusb">WinUSB</option>
-            <option value="libusb">libusb</option>
-          </select>
-        </label>
-
         <DesktopUpdateSettings />
       </div>
 
       <PluginManagement plugins={plugins} onRefresh={onRefreshPlugins} onLog={onLog} />
 
       <div className="ui-card min-w-0 divide-y divide-slate-200 text-sm dark:divide-slate-800">
-        <DriverGuide />
+        <DriverGuide>
+          <select
+            aria-label={t("settings.usb")}
+            value={settings.usb_backend}
+            onChange={(e) => onUpdate({ usb_backend: e.target.value as UsbBackend })}
+            className={SETTING_SELECT}
+          >
+            <option value="auto">{t("settings.usbAuto")}</option>
+            <option value="winusb">WinUSB</option>
+            <option value="libusb">libusb</option>
+          </select>
+        </DriverGuide>
         <div className={SETTING_ROW}>
           <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
             <h2 className="flex items-center gap-2 font-medium">

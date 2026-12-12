@@ -1,6 +1,6 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, RefreshCw, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, Copy, RefreshCw, ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 interface EnvCheckReport {
@@ -10,10 +10,10 @@ interface EnvCheckReport {
   fix_hint: string;
 }
 
-export function DriverGuide() {
+export function DriverGuide({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
   const [report, setReport] = useState<EnvCheckReport | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -48,48 +48,58 @@ export function DriverGuide() {
     }
   };
 
+  const windows = report?.os === "windows";
+  const status = loading ? "driver.checking"
+    : !report ? "driver.failed"
+    : windows ? (report.ok ? "driver.deviceDetected" : "driver.deviceNotDetected")
+    : report.ok ? "driver.ok" : "driver.needConfig";
+  const statusColor = loading
+    ? "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+    : report?.ok
+      ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+      : "bg-amber-500/10 text-amber-700 dark:text-amber-400";
+
   return (
     <section className="min-w-0 px-3 py-2">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <h2 className="flex items-center gap-2 font-medium">
             <ShieldCheck className="size-3.5 shrink-0 text-blue-500" />
-            {t("driver.title")}
+            {t("settings.usb")}
           </h2>
-          {report && !loading && (
-            <span className={`rounded px-1.5 py-0.5 text-xs font-medium ${report.ok
-              ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-              : "bg-amber-500/10 text-amber-700 dark:text-amber-400"}`}>
-              {t(report.ok ? "driver.ok" : "driver.needConfig")}
-            </span>
-          )}
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-controls={detailsId}
+            title={t(expanded ? "settings.collapseDetails" : "driver.details")}
+            onClick={() => setExpanded((open) => !open)}
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium hover:underline ${statusColor}`}
+          >
+            {t(status)}
+            <ChevronDown className={`size-3 shrink-0 ${expanded ? "rotate-180" : ""}`} aria-hidden="true" />
+          </button>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {children}
+      </div>
+      <div id={detailsId} hidden={!expanded} className="mt-2 space-y-2 border-t border-slate-200 pt-2 text-xs dark:border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="min-w-0 text-slate-500 dark:text-slate-400">{t("settings.usbDesc")}</p>
           <button type="button" disabled={loading} onClick={runCheck} className="ui-btn-secondary">
-            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
             {t(loading ? "driver.checking" : "driver.recheck")}
           </button>
-          {report && (
-            <button type="button" className="ui-btn-secondary" aria-expanded={expanded} aria-controls={detailsId}
-              onClick={() => setExpanded((open) => !open)}>
-              {t(expanded ? "settings.collapseDetails" : "driver.details")}
-            </button>
-          )}
         </div>
-      </div>
-      {errorMsg && <div role="alert" className="ui-alert-warn mt-2 block break-all">{errorMsg}</div>}
-      {report && !report.ok && !loading && (
-        <p className="mt-1 break-words text-xs text-amber-700 dark:text-amber-400">{report.summary}</p>
-      )}
-      <div id={detailsId} hidden={!expanded || !report}>
-        {expanded && report && (
-          <div className="mt-2 space-y-2 border-t border-slate-200 pt-2 text-xs dark:border-slate-800">
+        {errorMsg && <div role="alert" className="ui-alert-warn block break-all">{errorMsg}</div>}
+        {report && !loading && (
+          <>
             <p className="flex flex-wrap items-baseline gap-2">
               <span className="text-slate-500 dark:text-slate-400">{t("driver.os")}</span>
               <code className="min-w-0 break-all">{report.os}</code>
             </p>
-            {report.ok && <p className="break-words text-slate-600 dark:text-slate-300">{report.summary}</p>}
-            {!report.ok && report.fix_hint && (
+            <p className={`break-words ${report.ok ? "text-slate-600 dark:text-slate-300" : "text-amber-700 dark:text-amber-400"}`}>
+              {windows ? t(status) : report.summary}
+            </p>
+            {!report.ok && report.fix_hint && (report.os === "linux" ? (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="min-w-0 flex-1 text-slate-600 dark:text-slate-400">{t("driver.guide")}</p>
@@ -102,8 +112,8 @@ export function DriverGuide() {
                   {report.fix_hint}
                 </pre>
               </>
-            )}
-          </div>
+            ) : <p className="break-words text-slate-600 dark:text-slate-300">{report.fix_hint}</p>)}
+          </>
         )}
       </div>
     </section>

@@ -153,7 +153,7 @@
     "screen": "ADB 投屏",
     "gpio": "GPIO 配置",
     "automation": "事件与电源",
-    "ai": "AI 协同台",
+    "ai": "AI 协同",
     "workspaces": "设备工作区",
     "removeCurrentWorkspace": "移除当前工作区",
     "addWorkspace": "新建工作区",
@@ -358,6 +358,11 @@
     "export": "导出 .log",
     "clear": "清空",
     "empty": "暂无日志"
+  },
+  "automation": {
+    "ruleTab": "事件规则",
+    "powerTab": "电源配置",
+    "flowPreview": "流程预览"
   },
   "automationDraft": {
     "badge": "AI 草稿",
@@ -681,27 +686,30 @@
     "tapToRead": "点击读取"
   },
   "driver": {
-    "title": "环境检测",
     "recheck": "重新检测",
     "details": "查看详情",
     "checking": "检测中...",
     "os": "当前系统",
     "ok": "正常",
     "needConfig": "需要配置",
+    "failed": "检测失败",
+    "deviceDetected": "已检测到设备",
+    "deviceNotDetected": "未检测到设备",
     "guide": "配置方法：复制下方命令到终端执行（需输入 sudo 密码），完成后重新插拔设备并点击「重新检测」。",
     "copy": "复制",
     "copied": "已复制"
   },
   "settings": {
     "title": "系统设置",
-    "lang": "界面语言",
-    "theme": "主题外观",
+    "lang": "语言",
+    "theme": "主题",
     "system": "跟随系统",
     "dark": "深色模式",
     "light": "浅色模式",
-    "usb": "USB 驱动后端",
+    "usb": "USB 驱动",
+    "usbAuto": "自动",
     "usbDesc": "Windows 默认 WinUSB，Linux/macOS 默认 libusb",
-    "version": "应用版本",
+    "version": "版本",
     "collapseDetails": "收起",
     "update": {
       "check": "检查更新",
@@ -748,7 +756,7 @@
   },
   "plugins": {
     "title": "扩展插件管理",
-    "settingsTitle": "项目拓展插件",
+    "settingsTitle": "插件",
     "add": "安装插件",
     "configure": "配置",
     "more": "更多操作",

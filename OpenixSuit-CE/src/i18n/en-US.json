@@ -360,6 +360,11 @@
     "clear": "Clear",
     "empty": "No logs yet"
   },
+  "automation": {
+    "ruleTab": "Event Rules",
+    "powerTab": "Power Config",
+    "flowPreview": "Flow Preview"
+  },
   "automationDraft": {
     "badge": "AI Draft",
     "ruleReview": "Review the serial session, trigger condition, and actions, then select Enabled and save the rule.",
@@ -682,7 +687,6 @@
     "tapToRead": "Tap to read"
   },
   "driver": {
-    "title": "Environment Check",
     "recheck": "Re-check",
     "details": "View Details",
     "checking": "Checking...",
@@ -690,6 +694,9 @@
     "capability": "Requested capability",
     "ok": "OK",
     "needConfig": "Needs Setup",
+    "failed": "Check Failed",
+    "deviceDetected": "Device Detected",
+    "deviceNotDetected": "No Device Detected",
     "guide": "Run the command below in terminal (requires sudo), replug the device, then click Re-check.",
     "copy": "Copy",
     "copied": "Copied"
@@ -701,7 +708,8 @@
     "system": "Follow System",
     "dark": "Dark",
     "light": "Light",
-    "usb": "USB Backend",
+    "usb": "USB Driver",
+    "usbAuto": "Auto",
     "usbDesc": "WinUSB default on Windows, libusb on Linux/macOS",
     "version": "Version",
     "collapseDetails": "Collapse",
@@ -750,7 +758,7 @@
   },
   "plugins": {
     "title": "Plugins",
-    "settingsTitle": "Project Extension Plugins",
+    "settingsTitle": "Plugins",
     "add": "Install Plugin",
     "configure": "Configure",
     "more": "More Actions",

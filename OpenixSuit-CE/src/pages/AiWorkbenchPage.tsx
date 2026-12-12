@@ -167,7 +167,7 @@ export function AiWorkbenchPage({ syncEvents, onLog }: AiWorkbenchPageProps) {
       <div className="ui-toolbar">
         <h2 className="ui-title">
           <Bot className="size-4 text-violet-500" />
-          {t("aiWorkbench.title")}
+          {t("nav.ai")}
         </h2>
         <button
           type="button"
